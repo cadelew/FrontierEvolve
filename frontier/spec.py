@@ -63,6 +63,16 @@ class StageSpec:
     shard_ids: tuple[str, ...] = ("default",)
     memory_limit_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB default
     cpu_seconds: float | None = None  # defaults to timeout_s if unset
+    depends_on_shard: bool = True
+    depends_on_seed: bool = True
+    """Whether this stage's *result* can differ by shard or seed. A stage 0
+    that only parses and imports the candidate depends on neither, so both are
+    declared False and the memo key substitutes a wildcard — one stage-0
+    evaluation then serves every shard and every seed. That is the cheapest
+    and highest-frequency cache hit in the system. Defaults are True because
+    assuming independence when it doesn't hold serves a wrong cached result,
+    which is the worst failure mode available here."""
+
     max_coefficient_of_variation: float = 0.20
     """Measurement mode only. If the stddev/mean across repeats exceeds
     this fraction for any metric, the result is rejected as untrustworthy
@@ -105,8 +115,17 @@ class TaskSpec:
     stages: tuple[StageSpec, ...]
     deterministic: bool = True
     evaluator_version: str = "1"
+    normalization: str = "ast"
+    """How candidate programs are canonicalized before hashing for dedup.
+    "ast" ignores comments, docstrings, and formatting; "exact" hashes the
+    bytes. The escape hatch exists because AST normalization discards
+    docstrings, which a candidate could in principle read via __doc__ — rare,
+    but a task that does so must be able to opt out rather than silently
+    share a memo row with a semantically different program."""
 
     def __post_init__(self) -> None:
+        if self.normalization not in ("ast", "exact"):
+            raise ValueError(f"task {self.name!r}: normalization must be 'ast' or 'exact', got {self.normalization!r}")
         if not self.metrics:
             raise ValueError(f"task {self.name!r}: must declare at least one metric")
         if not self.stages:
