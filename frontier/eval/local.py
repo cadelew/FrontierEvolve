@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import pathlib
 import shutil
 import signal
@@ -55,6 +56,28 @@ _THREAD_PIN_ENV = {
 # unblockable — but a process wedged in uninterruptible kernel I/O can, in
 # principle, delay reaping past the signal itself.
 _REAP_GRACE_S = 2.0
+
+
+def _drain_fd(fd: int) -> bytes:
+    """Read a descriptor to EOF and close it. Runs on a worker thread.
+
+    Draining concurrently with the subprocess rather than after it removes any
+    dependence on the pipe's buffer capacity: a response larger than the
+    buffer would otherwise block the driver's final write forever, which
+    presents as a wall-clock timeout on a candidate that actually succeeded.
+    """
+    chunks: list[bytes] = []
+    try:
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
 
 
 class LocalRunner:
@@ -174,32 +197,33 @@ class LocalRunner:
         run_id = uuid.uuid4().hex
         scratch = self.work_root / run_id
         scratch.mkdir(parents=True)
+        read_fd: int | None = None
+        write_fd: int | None = None
         try:
-            request_path = scratch / "request.json"
-            response_path = scratch / "response.json"
-            request_path.write_text(
-                json.dumps(
-                    {
-                        "candidate_path": str(pathlib.Path(candidate_path).resolve()),
-                        "evaluator_path": str(pathlib.Path(evaluator_path).resolve()),
-                        "stage": stage.name,
-                        "shard_id": shard_id,
-                        "seed": seed,
-                        "cpu_seconds": stage.effective_cpu_seconds,
-                        "elevate_qos": elevate_qos,
-                    }
-                ),
-                encoding="utf-8",
-            )
+            # Request goes over stdin, response over an inherited descriptor.
+            # Neither is a path the candidate can reach -- see driver.py's
+            # module docstring for why that matters.
+            request = json.dumps(
+                {
+                    "candidate_path": str(pathlib.Path(candidate_path).resolve()),
+                    "evaluator_path": str(pathlib.Path(evaluator_path).resolve()),
+                    "stage": stage.name,
+                    "shard_id": shard_id,
+                    "seed": seed,
+                    "cpu_seconds": stage.effective_cpu_seconds,
+                    "elevate_qos": elevate_qos,
+                }
+            ).encode("utf-8")
 
             profile = write_profile(scratch, dest=scratch / "profile.sb")
+            read_fd, write_fd = os.pipe()
+            os.set_inheritable(write_fd, True)
             cmd = profile.command_prefix() + [
                 sys.executable,
                 "-B",  # don't attempt .pyc cache writes — scratch-only fs anyway
                 "-m",
                 "frontier.sandbox.driver",
-                str(request_path),
-                str(response_path),
+                str(write_fd),
             ]
             env = {
                 **_THREAD_PIN_ENV,
@@ -213,14 +237,41 @@ class LocalRunner:
                 cwd=str(scratch),
                 env=env,
                 start_new_session=True,  # own process group -> killpg reaches everything
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                pass_fds=(write_fd,),
             )
+            # Drop our copy of the write end immediately: while we hold it the
+            # child's exit never produces an EOF and the drain never finishes.
+            os.close(write_fd)
+            write_fd = None
 
-            timed_out, oom, stdout, stderr = await self._supervise(proc, stage.timeout_s, stage.memory_limit_bytes)
+            reader = asyncio.create_task(asyncio.to_thread(_drain_fd, read_fd))
+            read_fd = None  # the drain thread owns it and closes it
+
+            try:
+                timed_out, oom, stdout, stderr = await self._supervise(
+                    proc, stage.timeout_s, stage.memory_limit_bytes, request
+                )
+            except asyncio.CancelledError:
+                # Nothing else kills this process: it is in its own session, so
+                # it never sees the terminal's SIGINT, and the `finally` below
+                # is about to delete the scratch directory out from under it.
+                #
+                # Measured with this handler removed: the orphan does not just
+                # burn a core until its CPU rlimit fires, it also keeps the
+                # event loop from closing, so the *cancelling* process hangs
+                # too. The controller cancels evaluations routinely (Ctrl-C,
+                # budget kill, lease expiry), so this path is load-bearing
+                # rather than defensive.
+                kill_process_group(proc.pid)
+                reader.cancel()  # the kill EOFs the pipe; the thread self-closes
+                raise
+
             duration_s = time.monotonic() - start
 
-            response = self._read_response(response_path)
+            response = self._parse_response(await reader)
             stdout_head, stdout_hash = self._capture_output(stdout)
             stderr_head, stderr_hash = self._capture_output(stderr)
 
@@ -238,16 +289,19 @@ class LocalRunner:
                 evaluator_version=evaluator_version,
             )
         finally:
+            for fd in (read_fd, write_fd):
+                if fd is not None:
+                    os.close(fd)
             if not self.keep_scratch:
                 shutil.rmtree(scratch, ignore_errors=True)
 
     async def _supervise(
-        self, proc: asyncio.subprocess.Process, timeout_s: float, memory_limit_bytes: int
+        self, proc: asyncio.subprocess.Process, timeout_s: float, memory_limit_bytes: int, stdin_bytes: bytes
     ) -> tuple[bool, bool, bytes, bytes]:
         """Race the process's natural exit against the memory watchdog and
         the wall-clock timeout. Returns (timed_out, oom, stdout, stderr)."""
         watchdog_task = asyncio.create_task(watch_memory(proc.pid, memory_limit_bytes))
-        wait_task = asyncio.create_task(proc.communicate())
+        wait_task = asyncio.create_task(proc.communicate(input=stdin_bytes))
 
         timed_out = False
         oom = False
@@ -280,15 +334,23 @@ class LocalRunner:
 
         return timed_out, oom, stdout, stderr
 
-    def _read_response(self, response_path: pathlib.Path) -> dict | None:
-        try:
-            text = response_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return None
+    def _parse_response(self, data: bytes) -> dict | None:
+        """Decode the driver's response frame.
+
+        The *last* well-formed line wins. A candidate that guesses the
+        descriptor number can write to the channel, but only before evaluate()
+        returns — the driver writes its own frame after that and then closes
+        the descriptor, so the real response is always last.
+        """
+        for line in reversed(data.decode("utf-8", errors="replace").splitlines()):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+        return None
 
     def _capture_output(self, data: bytes) -> tuple[str, str | None]:
         head = data[:STDOUT_HEAD_BYTES].decode("utf-8", errors="replace")
@@ -323,28 +385,22 @@ class LocalRunner:
             evaluator_version=evaluator_version,
         )
 
-        # A forced kill (timeout or OOM) always wins over file content, even
-        # if response_path happens to contain something parseable.
+        # A forced kill (timeout or OOM) always wins over channel content,
+        # even if what we read parses cleanly.
         #
-        # Why this ordering matters: response_path lives inside the same
-        # scratch subpath the candidate can write to (the driver needs
-        # write access there for its own legitimate response, and denying
-        # candidate writes to that one path specifically isn't practical
-        # under Seatbelt's path-based rules without also blocking the
-        # driver). Normally that's harmless — the driver always computes
-        # its response in memory and writes it *after* evaluate() returns,
-        # strictly overwriting anything the candidate wrote earlier in the
-        # same single-threaded run, with no concurrent writer that could
-        # land afterward (fork is denied, so nothing can race that final
-        # write under ordinary execution). The one case where a candidate
-        # *could* win the race is if we forcibly kill the process
-        # mid-flight: the driver's own final write might never happen, and
-        # a forged `{"kind": "outcome", "outcome": {"ok": true, ...}}` a
-        # malicious candidate wrote earlier could be the only thing on
-        # disk. So: once we know we had to force a kill, we no longer trust
-        # anything response_path contains, regardless of how well-formed it
-        # looks — the taxonomy synthesized from what *we* observed
-        # (timed_out / oom) is authoritative instead.
+        # Why this ordering matters: a candidate can guess the response
+        # descriptor's number and write to it. Under ordinary execution that
+        # is harmless — the driver computes its response in memory, writes it
+        # *after* evaluate() returns, and closes the descriptor, so its frame
+        # is always the last one and nothing can append afterward (fork is
+        # denied, and the close defeats an atexit handler). The one case where
+        # a candidate could win is if we forcibly kill the process mid-flight:
+        # the driver's own write never happens, and a forged
+        # `{"kind": "outcome", "outcome": {"ok": true, ...}}` written earlier
+        # could be the only frame on the channel. So: once we know we had to
+        # force a kill, we no longer trust anything we read, regardless of how
+        # well-formed it looks — the taxonomy synthesized from what *we*
+        # observed (timed_out / oom) is authoritative instead.
         if timed_out or oom:
             response = None
 
@@ -354,7 +410,22 @@ class LocalRunner:
             if kind == "outcome":
                 outcome = EvalOutcome.from_json_dict(response["outcome"])
                 if outcome.ok:
-                    metrics = tuple(Metric(name=n, mean=v) for n, v in outcome.metrics)
+                    try:
+                        metrics = tuple(Metric(name=n, mean=float(v)) for n, v in outcome.metrics)
+                    except (TypeError, ValueError) as exc:
+                        # NaN and inf round-trip through JSON, so an evaluator
+                        # can report one without noticing — a candidate
+                        # returning infinite radii is enough. Metric rejects
+                        # non-finite means, and unguarded that ValueError takes
+                        # down the controller task rather than the candidate.
+                        # The plan requires NaN/inf be rejected explicitly;
+                        # rejecting them is the candidate's failure, not ours.
+                        return EvalResult(
+                            status=EvalStatus.FAILED,
+                            failure_kind=FailureKind.WRONG_ANSWER,
+                            failure_signature=f"evaluator reported an unusable metric value: {exc}",
+                            **common,
+                        )
                     return EvalResult(status=EvalStatus.OK, metrics=metrics, **common)
                 return EvalResult(
                     status=EvalStatus.FAILED,

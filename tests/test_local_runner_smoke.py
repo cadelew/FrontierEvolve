@@ -1,7 +1,9 @@
 """Basic wiring smoke tests for LocalRunner, before the full adversarial
 suite (test_sandbox_adversarial.py) gets into attack scenarios."""
 
+import asyncio
 import pathlib
+import time
 
 import pytest
 
@@ -158,3 +160,98 @@ async def test_measurement_mode_rejects_high_variance(tmp_path, runner):
     assert result.failure_kind is FailureKind.INFRA_ERROR
     assert result.is_infra_failure
     assert "coefficient of variation" in result.failure_signature
+
+
+# ---------------------------------------------------------------------
+# Cancellation must not leave an orphan burning a core.
+# ---------------------------------------------------------------------
+
+
+async def test_cancelling_an_evaluation_kills_the_sandboxed_process(tmp_path):
+    """The controller cancels evaluations routinely -- Ctrl-C, budget kill,
+    lease expiry -- and the sandboxed process is in its own session, so it
+    never sees the terminal's SIGINT. Without an explicit kill it survives as
+    an orphan, spinning until its CPU rlimit fires, while the scratch
+    directory is deleted out from under it.
+
+    Asserted behaviourally rather than by pid: a killed process stops writing
+    its heartbeat. A zombie that has been reaped or not is irrelevant -- what
+    matters is that it stopped executing.
+    """
+    work_root = tmp_path / "work"
+    runner = LocalRunner(work_root=work_root, keep_scratch=True)
+    candidate = _write(
+        tmp_path / "candidate.py",
+        "import os, time\n"
+        "def solve(n):\n"
+        "    beat = os.path.join(os.getcwd(), 'heartbeat')\n"
+        "    while True:\n"
+        "        with open(beat, 'w') as f:\n"
+        "            f.write(repr(time.time()))\n"
+        "        time.sleep(0.02)\n",
+    )
+    evaluator = _write(
+        tmp_path / "evaluator.py",
+        "from frontier.spec import EvalOutcome\n"
+        "def evaluate(candidate, stage, shard_id, seed):\n"
+        "    candidate.solve(0)\n"
+        "    return EvalOutcome.success(score=1.0)\n",
+    )
+    # Long enough that only the cancellation can end this run.
+    stage = StageSpec(name="s0", timeout_s=60.0)
+
+    task = asyncio.create_task(
+        runner.evaluate(
+            candidate_path=candidate, evaluator_path=evaluator, stage=stage, shard_id="default", seed=0
+        )
+    )
+
+    beats: list[pathlib.Path] = []
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        beats = list(work_root.glob("*/heartbeat"))
+        if beats:
+            break
+        await asyncio.sleep(0.05)
+    assert beats, "candidate never started; the test proves nothing"
+    heartbeat = beats[0]
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await asyncio.sleep(0.5)
+    settled = heartbeat.read_text()
+    await asyncio.sleep(0.5)
+    assert heartbeat.read_text() == settled, "sandboxed process survived cancellation and is still running"
+
+
+# ---------------------------------------------------------------------
+# A metric the runner cannot represent is the candidate's failure, not ours.
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", ["float('inf')", "float('-inf')", "float('nan')"])
+async def test_non_finite_metric_fails_the_candidate_rather_than_the_runner(tmp_path, runner, value):
+    """NaN and inf round-trip through JSON, so an evaluator can report one
+    without noticing -- a candidate returning infinite radii is enough. Metric
+    rejects non-finite means, and unguarded that ValueError propagates out of
+    the runner and takes down the controller task instead of scoring the
+    candidate."""
+    candidate = _write(tmp_path / "candidate.py", "def solve(n):\n    return 1\n")
+    evaluator = _write(
+        tmp_path / "evaluator.py",
+        "from frontier.spec import EvalOutcome\n"
+        "def evaluate(candidate, stage, shard_id, seed):\n"
+        f"    return EvalOutcome.success(score={value})\n",
+    )
+    stage = StageSpec(name="s0", timeout_s=10.0)
+
+    result = await runner.evaluate(
+        candidate_path=candidate, evaluator_path=evaluator, stage=stage, shard_id="default", seed=0
+    )
+
+    assert result.status is EvalStatus.FAILED
+    assert result.failure_kind is FailureKind.WRONG_ANSWER
+    assert "metric" in (result.failure_signature or "")
+    assert not result.has_metric("score")
