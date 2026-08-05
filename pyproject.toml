@@ -5,6 +5,8 @@ description = "A graph-directed evolutionary coding agent"
 requires-python = ">=3.11"
 dependencies = [
     "psutil>=7.2.2",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
     "zstandard>=0.22",
 ]
 
@@ -19,10 +21,23 @@ numpy = [
     "numpy>=1.26",
 ]
 
+[project.scripts]
+frontier = "frontier.cli:main"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 timeout = 60
 asyncio_mode = "auto"
+# Default run stays fast, offline, and free. Opt in with `-m network` or
+# `-m live`; `-m live` is the only one that costs money.
+addopts = "-m 'not network and not live'"
+markers = [
+    "slow: multi-second; excluded from the fast loop",
+    "db: needs Postgres (skips cleanly if unreachable; `docker compose up -d db`)",
+    "sandbox: spawns real sandboxed subprocesses",
+    "network: hits the Anthropic API but costs ~nothing (count_tokens)",
+    "live: hits the Anthropic API and costs real money",
+]
 
 [build-system]
 requires = ["hatchling"]

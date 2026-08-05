@@ -1,0 +1,445 @@
+"""Every SQL statement in the system, as typed async functions.
+
+Kept in one module rather than scattered across callers so the queries M2
+(relational context assembly) and M3 (the frontier scheduler) are built on
+are all in one place and can be read as a set.
+
+Each function takes an open connection rather than a store, so a caller can
+compose several into one transaction -- which is the point of GraphStore.tx().
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import decimal
+import uuid
+from collections.abc import Sequence
+from typing import Any
+
+import psycopg
+from psycopg.types.json import Jsonb
+
+from frontier.eval.key import CacheKeyInputs
+from frontier.types import EvalResult, EvalStatus, Metric
+
+# -- runs ------------------------------------------------------------------
+
+
+async def insert_run(
+    cx: psycopg.AsyncConnection,
+    *,
+    task_name: str,
+    config: dict[str, Any],
+    runtime_image: str,
+    machine_class: str,
+    harness_version: str,
+    normalizer_version: str,
+    cache_namespace: str,
+    seed: int,
+    budget_usd: decimal.Decimal,
+) -> uuid.UUID:
+    run_id = uuid.uuid4()
+    await cx.execute(
+        """
+        INSERT INTO run (id, task_name, config, runtime_image, machine_class, harness_version,
+                         normalizer_version, cache_namespace, seed, budget_usd, status)
+        VALUES (%(id)s, %(task_name)s, %(config)s, %(runtime_image)s, %(machine_class)s,
+                %(harness_version)s, %(normalizer_version)s, %(cache_namespace)s, %(seed)s,
+                %(budget_usd)s, 'running')
+        """,
+        {
+            "id": run_id,
+            "task_name": task_name,
+            "config": Jsonb(config),
+            "runtime_image": runtime_image,
+            "machine_class": machine_class,
+            "harness_version": harness_version,
+            "normalizer_version": normalizer_version,
+            "cache_namespace": cache_namespace,
+            "seed": seed,
+            "budget_usd": budget_usd,
+        },
+    )
+    return run_id
+
+
+async def finish_run(cx: psycopg.AsyncConnection, run_id: uuid.UUID, *, status: str, stop_reason: str) -> None:
+    await cx.execute(
+        "UPDATE run SET status = %s, stop_reason = %s, ended_at = now() WHERE id = %s",
+        (status, stop_reason, run_id),
+    )
+
+
+async def add_spend(cx: psycopg.AsyncConnection, run_id: uuid.UUID, usd: decimal.Decimal) -> decimal.Decimal:
+    """Accumulate spend and return the new total.
+
+    Returning the post-update total from the database rather than tracking it
+    in memory keeps the budget governor correct across a resume.
+    """
+    row = await (
+        await cx.execute(
+            "UPDATE run SET spent_usd = spent_usd + %s WHERE id = %s RETURNING spent_usd",
+            (usd, run_id),
+        )
+    ).fetchone()
+    assert row is not None
+    return row["spent_usd"]
+
+
+# -- candidates ------------------------------------------------------------
+
+
+async def next_generation(cx: psycopg.AsyncConnection, run_id: uuid.UUID, parent_ids: Sequence[uuid.UUID]) -> int:
+    """One past the deepest parent. This is what makes the DAG acyclic by
+    construction rather than by check."""
+    if not parent_ids:
+        return 0
+    row = await (
+        await cx.execute(
+            "SELECT COALESCE(MAX(generation), -1) AS g FROM candidate WHERE run_id = %s AND id = ANY(%s)",
+            (run_id, list(parent_ids)),
+        )
+    ).fetchone()
+    assert row is not None
+    return int(row["g"]) + 1
+
+
+async def insert_candidate(
+    cx: psycopg.AsyncConnection,
+    *,
+    run_id: uuid.UUID,
+    generation: int,
+    exact_hash: str,
+    norm_hash: str,
+    status: str = "admitted",
+    base_ref: uuid.UUID | None = None,
+    patch_depth: int = 0,
+    source_hash: str | None = None,
+    patch_hash: str | None = None,
+    features: dict[str, Any] | None = None,
+) -> uuid.UUID:
+    candidate_id = uuid.uuid4()
+    await cx.execute(
+        """
+        INSERT INTO candidate (id, run_id, generation, base_ref, patch_depth, source_hash,
+                               patch_hash, exact_hash, norm_hash, status, features)
+        VALUES (%(id)s, %(run_id)s, %(generation)s, %(base_ref)s, %(patch_depth)s, %(source_hash)s,
+                %(patch_hash)s, %(exact_hash)s, %(norm_hash)s, %(status)s, %(features)s)
+        """,
+        {
+            "id": candidate_id,
+            "run_id": run_id,
+            "generation": generation,
+            "base_ref": base_ref,
+            "patch_depth": patch_depth,
+            "source_hash": source_hash,
+            "patch_hash": patch_hash,
+            "exact_hash": exact_hash,
+            "norm_hash": norm_hash,
+            "status": status,
+            "features": Jsonb(features or {}),
+        },
+    )
+    return candidate_id
+
+
+async def find_candidate_by_norm_hash(
+    cx: psycopg.AsyncConnection, run_id: uuid.UUID, norm_hash: str
+) -> uuid.UUID | None:
+    row = await (
+        await cx.execute(
+            "SELECT id FROM candidate WHERE run_id = %s AND norm_hash = %s",
+            (run_id, norm_hash),
+        )
+    ).fetchone()
+    return row["id"] if row else None
+
+
+# -- actions ---------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ActionRow:
+    id: uuid.UUID
+    seq: int
+    kind: str
+    mode: str | None
+    tier: str | None
+    parent_candidate_id: uuid.UUID | None
+
+
+async def insert_action(
+    cx: psycopg.AsyncConnection,
+    *,
+    run_id: uuid.UUID,
+    seq: int,
+    kind: str,
+    status: str = "ready",
+    mode: str | None = None,
+    tier: str | None = None,
+    model: str | None = None,
+    priority: float = 0.0,
+    parent_candidate_id: uuid.UUID | None = None,
+    propensity: float | None = None,
+) -> uuid.UUID:
+    action_id = uuid.uuid4()
+    await cx.execute(
+        """
+        INSERT INTO action (id, run_id, seq, kind, status, mode, tier, model, priority,
+                            parent_candidate_id, propensity)
+        VALUES (%(id)s, %(run_id)s, %(seq)s, %(kind)s, %(status)s, %(mode)s, %(tier)s, %(model)s,
+                %(priority)s, %(parent_candidate_id)s, %(propensity)s)
+        """,
+        {
+            "id": action_id,
+            "run_id": run_id,
+            "seq": seq,
+            "kind": kind,
+            "status": status,
+            "mode": mode,
+            "tier": tier,
+            "model": model,
+            "priority": priority,
+            "parent_candidate_id": parent_candidate_id,
+            "propensity": propensity,
+        },
+    )
+    return action_id
+
+
+async def claim_ready_actions(
+    cx: psycopg.AsyncConnection,
+    run_id: uuid.UUID,
+    *,
+    owner: str,
+    limit: int,
+    lease_s: float = 300.0,
+) -> list[ActionRow]:
+    """Claim up to `limit` ready actions, highest priority first.
+
+    SKIP LOCKED even though M1 runs a single controller: it costs six lines,
+    it exercises the partial index M3's multi-worker scheduler needs, and it
+    means turning on workers is a config change rather than a rewrite.
+    """
+    rows = await (
+        await cx.execute(
+            """
+            WITH claimed AS (
+                SELECT id FROM action
+                 WHERE run_id = %(run_id)s AND status = 'ready'
+                 ORDER BY priority DESC, seq
+                 FOR UPDATE SKIP LOCKED
+                 LIMIT %(limit)s
+            )
+            UPDATE action a
+               SET status = 'running',
+                   lease_owner = %(owner)s,
+                   lease_expires_at = now() + make_interval(secs => %(lease_s)s),
+                   started_at = COALESCE(a.started_at, now())
+              FROM claimed
+             WHERE a.id = claimed.id
+         RETURNING a.id, a.seq, a.kind, a.mode, a.tier, a.parent_candidate_id
+            """,
+            {"run_id": run_id, "owner": owner, "limit": limit, "lease_s": lease_s},
+        )
+    ).fetchall()
+    return [ActionRow(**row) for row in rows]
+
+
+async def complete_action(
+    cx: psycopg.AsyncConnection,
+    action_id: uuid.UUID,
+    *,
+    status: str = "done",
+    candidate_id: uuid.UUID | None = None,
+    usage: dict[str, Any] | None = None,
+    cost_usd: decimal.Decimal = decimal.Decimal(0),
+    price_table_version: str | None = None,
+    prompt_hash: str | None = None,
+    response_hash: str | None = None,
+    error: dict[str, Any] | None = None,
+) -> None:
+    await cx.execute(
+        """
+        UPDATE action
+           SET status = %(status)s, candidate_id = %(candidate_id)s, usage = %(usage)s,
+               cost_usd = %(cost_usd)s, price_table_version = %(ptv)s, prompt_hash = %(prompt_hash)s,
+               response_hash = %(response_hash)s, error = %(error)s,
+               lease_owner = NULL, lease_expires_at = NULL, finished_at = now()
+         WHERE id = %(id)s
+        """,
+        {
+            "id": action_id,
+            "status": status,
+            "candidate_id": candidate_id,
+            "usage": Jsonb(usage) if usage is not None else None,
+            "cost_usd": cost_usd,
+            "ptv": price_table_version,
+            "prompt_hash": prompt_hash,
+            "response_hash": response_hash,
+            "error": Jsonb(error) if error is not None else None,
+        },
+    )
+
+
+async def reclaim_expired_leases(cx: psycopg.AsyncConnection, run_id: uuid.UUID) -> int:
+    """Return work whose worker died back to the queue.
+
+    This is M1's crash-recovery path -- reconciliation, not event replay.
+    """
+    rows = await (
+        await cx.execute(
+            """
+            UPDATE action SET status = 'ready', lease_owner = NULL, lease_expires_at = NULL
+             WHERE run_id = %s AND status = 'running' AND lease_expires_at < now()
+         RETURNING id
+            """,
+            (run_id,),
+        )
+    ).fetchall()
+    return len(rows)
+
+
+# -- evaluations (the memoized unit) ---------------------------------------
+
+
+def _metrics_to_json(metrics: Sequence[Metric]) -> dict[str, dict[str, float | int]]:
+    return {m.name: {"mean": m.mean, "variance": m.variance, "n": m.n} for m in metrics}
+
+
+def metrics_from_json(payload: dict[str, Any]) -> tuple[Metric, ...]:
+    return tuple(
+        Metric(name=name, mean=float(v["mean"]), variance=float(v["variance"]), n=int(v["n"]))
+        for name, v in payload.items()
+    )
+
+
+async def lookup_evaluation(cx: psycopg.AsyncConnection, cache_key: str) -> dict[str, Any] | None:
+    """Read a memoized evaluation. Does NOT count the hit -- see bump_hit."""
+    return await (
+        await cx.execute("SELECT * FROM evaluation WHERE cache_key = %s", (cache_key,))
+    ).fetchone()
+
+
+async def bump_hit(cx: psycopg.AsyncConnection, evaluation_id: uuid.UUID) -> None:
+    await cx.execute("UPDATE evaluation SET hit_count = hit_count + 1 WHERE id = %s", (evaluation_id,))
+
+
+async def upsert_evaluation(
+    cx: psycopg.AsyncConnection,
+    *,
+    key: str,
+    inputs: CacheKeyInputs,
+    run_id: uuid.UUID,
+    result: EvalResult,
+) -> tuple[uuid.UUID, bool]:
+    """Record an evaluation, returning `(id, was_insert)`.
+
+    Takes the `CacheKeyInputs` the key was computed from rather than loose
+    arguments, so the stored columns and the key cannot drift apart -- a row
+    whose columns describe different conditions than its key is exactly the
+    silent-wrong-result failure the key exists to prevent.
+
+    `was_insert` is what keeps credit assignment honest: an action that hit
+    the memo must record zero cost and link to the *existing* evaluation, not
+    write a duplicate. Otherwise M3's strategy table credits one evaluation N
+    times and the bandit learns from phantom data.
+    """
+    evaluation_id = uuid.uuid4()
+    row = await (
+        await cx.execute(
+            """
+            INSERT INTO evaluation (
+                id, cache_key, first_run_id, task_name, stage, shard_id, seed, norm_hash,
+                normalizer_version, evaluator_version, stage_spec_hash, runtime_image, machine_class,
+                harness_version, status, failure_kind, failure_signature, metrics, duration_s,
+                exit_code, timed_out, stdout_hash, stderr_hash)
+            VALUES (
+                %(id)s, %(cache_key)s, %(run_id)s, %(task_name)s, %(stage)s, %(shard_id)s, %(seed)s,
+                %(norm_hash)s, %(normalizer_version)s, %(evaluator_version)s, %(stage_spec_hash)s,
+                %(runtime_image)s, %(machine_class)s, %(harness_version)s, %(status)s, %(failure_kind)s,
+                %(failure_signature)s, %(metrics)s, %(duration_s)s, %(exit_code)s, %(timed_out)s,
+                %(stdout_hash)s, %(stderr_hash)s)
+            ON CONFLICT (cache_key) DO NOTHING
+         RETURNING id
+            """,
+            {
+                "id": evaluation_id,
+                "cache_key": key,
+                "run_id": run_id,
+                "task_name": inputs.task_name,
+                "stage": inputs.stage,
+                "shard_id": inputs.shard_id,
+                "seed": inputs.seed,
+                "norm_hash": inputs.norm_hash,
+                "normalizer_version": inputs.normalizer_version,
+                "evaluator_version": inputs.evaluator_version,
+                "stage_spec_hash": inputs.stage_spec_hash,
+                "runtime_image": inputs.runtime_image,
+                "machine_class": inputs.machine_class,
+                "harness_version": inputs.harness_version,
+                "status": "ok" if result.status is EvalStatus.OK else "failed",
+                "failure_kind": result.failure_kind.value if result.failure_kind else None,
+                "failure_signature": result.failure_signature,
+                "metrics": Jsonb(_metrics_to_json(result.metrics)),
+                "duration_s": result.duration_s,
+                "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
+                "stdout_hash": result.stdout_hash,
+                "stderr_hash": result.stderr_hash,
+            },
+        )
+    ).fetchone()
+
+    if row is not None:
+        return row["id"], True
+
+    existing = await lookup_evaluation(cx, key)
+    assert existing is not None
+    return existing["id"], False
+
+
+# -- edges and events ------------------------------------------------------
+
+
+async def add_edge(
+    cx: psycopg.AsyncConnection,
+    *,
+    run_id: uuid.UUID,
+    kind: str,
+    src_type: str,
+    src_id: uuid.UUID,
+    dst_type: str,
+    dst_id: uuid.UUID,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    """Idempotent: re-adding the same edge is a no-op, which matters because
+    at-least-once delivery means a commit can be replayed."""
+    await cx.execute(
+        """
+        INSERT INTO edge (run_id, kind, src_type, src_id, dst_type, dst_id, payload)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (kind, src_id, dst_id) DO NOTHING
+        """,
+        (run_id, kind, src_type, src_id, dst_type, dst_id, Jsonb(payload or {})),
+    )
+
+
+async def append_event(
+    cx: psycopg.AsyncConnection, run_id: uuid.UUID, kind: str, payload: dict[str, Any] | None = None
+) -> int:
+    row = await (
+        await cx.execute(
+            "INSERT INTO event (run_id, kind, payload) VALUES (%s, %s, %s) RETURNING seq",
+            (run_id, kind, Jsonb(payload or {})),
+        )
+    ).fetchone()
+    assert row is not None
+    return int(row["seq"])
+
+
+async def register_artifact(cx: psycopg.AsyncConnection, *, hash: str, kind: str, size_bytes: int) -> None:
+    await cx.execute(
+        "INSERT INTO artifact (hash, kind, size_bytes) VALUES (%s, %s, %s) ON CONFLICT (hash) DO NOTHING",
+        (hash, kind, size_bytes),
+    )
