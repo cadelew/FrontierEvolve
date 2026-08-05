@@ -1,0 +1,215 @@
+"""Task specification and the evaluator contract.
+
+A *task* pairs a metric declaration with an evaluator: user-provided Python
+code that scores a candidate program. This module defines the data shapes
+(`TaskSpec`, `StageSpec`, `MetricSpec`) and the contract an evaluator module
+must satisfy (`EvalOutcome`, the `evaluate()` function signature below).
+
+Candidate and evaluator code run in the *same* sandboxed subprocess — the
+evaluator imports the candidate module and calls into it directly, since
+that's the only practical way to score arbitrary candidate code without
+building a full RPC boundary for M0. That means OS-level isolation is
+between the sandbox and the outside world (network, filesystem, resources),
+not between candidate and evaluator within the process. The mitigation for
+a candidate reading data it shouldn't (e.g. held-out test answers) is at the
+*prompt* level — never include held-out shard contents in anything shown to
+an LLM — not at the OS level. See frontier/sandbox for the process boundary.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import enum
+import pathlib
+
+from frontier.types import FailureKind, INFRA_FAILURE_KINDS, MetricDirection
+
+
+class EvalMode(enum.Enum):
+    """Which of the two evaluation disciplines a stage uses.
+
+    THROUGHPUT: run at full worker concurrency. Correct for metrics where
+    contention with sibling evaluations doesn't corrupt the number
+    (correctness checks, counts, quality scores).
+
+    MEASUREMENT: run at concurrency 1, elevated QoS, best-of-`repeats` with
+    variance reported. Required for any wall-clock metric — on a
+    heterogeneous-core machine (P-cores/E-cores) a throughput-mode timing is
+    not a number to be trusted.
+    """
+
+    THROUGHPUT = "throughput"
+    MEASUREMENT = "measurement"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class MetricSpec:
+    name: str
+    direction: MetricDirection
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class StageSpec:
+    """One step of a task's evaluation cascade.
+
+    Stages run in declaration order; the cascade (M1) kills a candidate at
+    the first stage it fails rather than running every stage regardless.
+    """
+
+    name: str
+    timeout_s: float
+    mode: EvalMode = EvalMode.THROUGHPUT
+    repeats: int = 1
+    shard_ids: tuple[str, ...] = ("default",)
+    memory_limit_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB default
+    cpu_seconds: float | None = None  # defaults to timeout_s if unset
+    max_coefficient_of_variation: float = 0.20
+    """Measurement mode only. If the stddev/mean across repeats exceeds
+    this fraction for any metric, the result is rejected as untrustworthy
+    (FailureKind.INFRA_ERROR — this is the harness's measurement
+    infrastructure failing to produce a trustworthy number, not the
+    candidate's fault) rather than reported as a noisy number. See the
+    plan's "reject the sample if variance exceeds a threshold" guidance."""
+
+    def __post_init__(self) -> None:
+        if self.timeout_s <= 0:
+            raise ValueError(f"stage {self.name!r}: timeout_s must be > 0")
+        if self.mode is EvalMode.MEASUREMENT and self.repeats < 3:
+            raise ValueError(
+                f"stage {self.name!r}: measurement mode needs repeats >= 3 "
+                "to compute a meaningful variance"
+            )
+        if self.mode is EvalMode.THROUGHPUT and self.repeats != 1:
+            raise ValueError(
+                f"stage {self.name!r}: throughput mode does not support "
+                "repeats > 1 (that's what measurement mode is for)"
+            )
+        if self.max_coefficient_of_variation <= 0:
+            raise ValueError(
+                f"stage {self.name!r}: max_coefficient_of_variation must be > 0"
+            )
+
+    @property
+    def effective_cpu_seconds(self) -> float:
+        return self.cpu_seconds if self.cpu_seconds is not None else self.timeout_s
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TaskSpec:
+    """A complete task definition: what to measure and how."""
+
+    name: str
+    description: str
+    evaluator_path: pathlib.Path
+    metrics: tuple[MetricSpec, ...]
+    stages: tuple[StageSpec, ...]
+    deterministic: bool = True
+    evaluator_version: str = "1"
+
+    def __post_init__(self) -> None:
+        if not self.metrics:
+            raise ValueError(f"task {self.name!r}: must declare at least one metric")
+        if not self.stages:
+            raise ValueError(f"task {self.name!r}: must declare at least one stage")
+        names = [m.name for m in self.metrics]
+        if len(names) != len(set(names)):
+            raise ValueError(f"task {self.name!r}: duplicate metric names in {names}")
+        stage_names = [s.name for s in self.stages]
+        if len(stage_names) != len(set(stage_names)):
+            raise ValueError(f"task {self.name!r}: duplicate stage names in {stage_names}")
+        if not self.evaluator_path.exists():
+            raise ValueError(
+                f"task {self.name!r}: evaluator_path does not exist: {self.evaluator_path}"
+            )
+
+    def metric_direction(self, name: str) -> MetricDirection:
+        for m in self.metrics:
+            if m.name == name:
+                return m.direction
+        raise KeyError(f"task {self.name!r} declares no metric named {name!r}")
+
+    def stage(self, name: str) -> StageSpec:
+        for s in self.stages:
+            if s.name == name:
+                return s
+        raise KeyError(f"task {self.name!r} declares no stage named {name!r}")
+
+    @property
+    def stage_names_in_order(self) -> tuple[str, ...]:
+        return tuple(s.name for s in self.stages)
+
+
+# --------------------------------------------------------------------------
+# The evaluator contract.
+#
+# A task's evaluator module (the file at TaskSpec.evaluator_path) must
+# define exactly one top-level function:
+#
+#     def evaluate(candidate, stage: str, shard_id: str, seed: int) -> EvalOutcome
+#
+# `candidate` is the already-imported candidate module — import failures are
+# caught by the driver *before* evaluate() is ever called and turned into
+# NO_PARSE/NO_COMPILE outcomes, so evaluator authors can assume `candidate`
+# imported cleanly and just call into it.
+#
+# evaluate() may raise; the driver catches any exception and converts it to
+# a CRASH outcome with the exception's repr as the failure signature.
+# evaluate() must NOT catch its own timeouts or resource limits — the
+# harness enforces those at the process level from outside the sandbox.
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class EvalOutcome:
+    """What evaluate() returns. Constructed by evaluator code (which runs
+    inside the sandbox); turned into JSON by the driver; turned back into a
+    full EvalResult by the runner (which runs outside the sandbox and adds
+    fields — duration, exit code, captured stdout/stderr — that only the
+    outer process can observe)."""
+
+    ok: bool
+    metrics: tuple[tuple[str, float], ...] = ()
+    failure_kind: FailureKind | None = None
+    failure_signature: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.ok and self.failure_kind is not None:
+            raise ValueError("a successful EvalOutcome must not carry a failure_kind")
+        if not self.ok and self.failure_kind is None:
+            raise ValueError("a failed EvalOutcome must carry a failure_kind")
+        if self.failure_kind in INFRA_FAILURE_KINDS:
+            # Evaluators score candidates; they don't get to claim our own
+            # harness broke. INFRA_ERROR is reserved for the runner, which
+            # assigns it when the driver itself fails to run (crashed before
+            # producing a result, wrote malformed JSON, etc).
+            raise ValueError(
+                "evaluators must not report INFRA_ERROR — that outcome is "
+                "reserved for harness-detected failures"
+            )
+
+    @classmethod
+    def success(cls, **metrics: float) -> "EvalOutcome":
+        if not metrics:
+            raise ValueError("success() requires at least one metric=value")
+        return cls(ok=True, metrics=tuple(metrics.items()))
+
+    @classmethod
+    def failure(cls, kind: FailureKind, signature: str = "") -> "EvalOutcome":
+        return cls(ok=False, failure_kind=kind, failure_signature=signature or None)
+
+    def to_json_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "metrics": list(self.metrics),
+            "failure_kind": self.failure_kind.value if self.failure_kind else None,
+            "failure_signature": self.failure_signature,
+        }
+
+    @classmethod
+    def from_json_dict(cls, d: dict) -> "EvalOutcome":
+        return cls(
+            ok=d["ok"],
+            metrics=tuple((name, value) for name, value in d.get("metrics", [])),
+            failure_kind=FailureKind(d["failure_kind"]) if d.get("failure_kind") else None,
+            failure_signature=d.get("failure_signature"),
+        )
