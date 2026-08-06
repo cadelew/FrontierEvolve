@@ -288,3 +288,26 @@ def test_elites_returns_every_cell():
     archive.consider(a)
     archive.consider(b)
     assert {e.candidate_id for e in archive.elites()} == {a.candidate_id, b.candidate_id}
+
+
+def test_ranked_orders_best_first_when_maximizing():
+    grid = Grid((DescriptorSpec("x", edges=(0.25, 0.5, 0.75)),), scoring_stage="full")
+    archive = Archive(grid, MetricDirection.MAXIMIZE)
+    low, mid, high = _elite((0,), 1.0), _elite((1,), 5.0), _elite((2,), 3.0)
+    for e in (low, mid, high):
+        archive.consider(e)
+    assert [e.candidate_id for e in archive.ranked()] == [mid.candidate_id, high.candidate_id, low.candidate_id]
+
+
+def test_ranked_orders_best_first_when_minimizing():
+    grid = Grid((DescriptorSpec("x", edges=(0.25, 0.5, 0.75)),), scoring_stage="full")
+    archive = Archive(grid, MetricDirection.MINIMIZE)
+    low, mid, high = _elite((0,), 1.0), _elite((1,), 5.0), _elite((2,), 3.0)
+    for e in (low, mid, high):
+        archive.consider(e)
+    assert [e.candidate_id for e in archive.ranked()] == [low.candidate_id, high.candidate_id, mid.candidate_id]
+
+
+def test_ranked_is_empty_for_an_empty_archive():
+    grid = Grid((DescriptorSpec("x", edges=(0.5,)),), scoring_stage="full")
+    assert Archive(grid, MetricDirection.MAXIMIZE).ranked() == []

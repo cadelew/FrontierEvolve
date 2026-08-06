@@ -141,6 +141,13 @@ class Archive:
     def elites(self) -> list[Elite]:
         return list(self._cells.values())
 
+    def ranked(self) -> list[Elite]:
+        """Every elite, best-first, honouring `direction`. Shared by any
+        recipe that needs a total order over the archive rather than
+        per-cell or per-neighbourhood structure (top-k, near-miss)."""
+        reverse = self.direction is MetricDirection.MAXIMIZE
+        return sorted(self._cells.values(), key=lambda e: e.score, reverse=reverse)
+
     def neighbours(self, cell: tuple[int, ...], *, radius: int = 1) -> list[Elite]:
         out = []
         for n in self.grid.neighbours(cell, radius=radius):
