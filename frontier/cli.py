@@ -1,13 +1,21 @@
-"""Command line entry point.
-
-Grows with the milestone: `db` lands with the graph, `run` and `report` with
-the controller.
-"""
+"""Command line entry point."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import decimal
+import pathlib
 import sys
+import tempfile
+from typing import TYPE_CHECKING, Any
+
+from frontier.llm.routing import Tier
+
+if TYPE_CHECKING:
+    from frontier.run import RunReport
+
+_TIER_NAMES = {t.value: t for t in Tier}
 
 
 def _cmd_db(args: argparse.Namespace) -> int:
@@ -22,11 +30,137 @@ def _cmd_db(args: argparse.Namespace) -> int:
         return 0
 
     applied = apply_migrations(dsn)
-    if applied:
-        print(f"applied {len(applied)} migration(s): {', '.join(applied)}")
-    else:
-        print("schema already up to date")
+    print(f"applied {len(applied)} migration(s): {', '.join(applied)}" if applied else "schema already up to date")
     return 0
+
+
+def _load_dotenv() -> None:
+    """Read .env if present, tolerating whitespace around `=`.
+
+    Deliberately does not overwrite an already-set variable: an explicitly
+    exported key should win over a file.
+    """
+    import os
+
+    path = pathlib.Path(".env")
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+def _build_adapter(args: argparse.Namespace) -> Any:
+    from frontier.llm.fake import MutatingAdapter, ReplayAdapter
+
+    if args.adapter == "fake":
+        # Applicable diffs with deliberate repeats, so a free run exercises
+        # the whole pipeline including the memo path.
+        return MutatingAdapter(seed=args.seed)
+    if args.adapter == "replay":
+        if not args.cassette:
+            raise SystemExit("--adapter replay needs --cassette")
+        return ReplayAdapter(args.cassette)
+
+    _load_dotenv()
+    from frontier.llm.adapter import AnthropicAdapter
+
+    return AnthropicAdapter(max_tokens=args.max_tokens, effort=args.effort)
+
+
+async def _run(args: argparse.Namespace) -> int:
+    from bench.registry import resolve
+    from frontier.control.loop import RunConfig
+    from frontier.graph.store import GraphStore, default_dsn
+    from frontier.run import execute_run, seed_program
+    from frontier.store import ContentStore
+    from frontier.tasks import load_spec
+
+    task = load_spec(resolve(args.task))
+    tiers = frozenset(_TIER_NAMES[name] for name in args.tiers)
+
+    config = RunConfig(
+        task_ref=args.task,
+        seed=args.seed,
+        max_candidates=args.max_candidates,
+        budget_usd=decimal.Decimal(str(args.budget_usd)),
+        wall_clock_s=args.wall_clock_s,
+        sampler_concurrency=args.sampler_concurrency,
+        evaluator_concurrency=args.evaluator_concurrency,
+    )
+
+    work_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-run"))
+    store = ContentStore(work_root / "cas")
+    adapter = _build_adapter(args)
+
+    graph = await GraphStore.connect(args.dsn or default_dsn())
+    try:
+        report = await execute_run(
+            task=task,
+            graph=graph,
+            adapter=adapter,
+            config=config,
+            seed_source=seed_program(task),
+            work_root=work_root,
+            store=store,
+            allowed_tiers=tiers,
+            cache_namespace=args.cache_namespace,
+            stages=tuple(args.stages) if args.stages else None,
+            skip_preflight=args.adapter != "anthropic",
+        )
+    finally:
+        await graph.close()
+
+    _print_report(report, assert_m1=args.assert_m1)
+    if args.assert_m1:
+        return 0 if all(ok for ok, _ in report.m1_criteria().values()) else 1
+    return 0
+
+
+def _print_report(report: RunReport, *, assert_m1: bool) -> None:
+    s = report.summary
+    print()
+    print(f"run          {report.run_id}")
+    print(f"stopped      {s.stop_reason.value}")
+    print(f"wall         {s.wall_s:.1f}s")
+    print(f"spent        ${s.spent_usd}")
+    print()
+    print(f"admitted     {report.admitted}")
+    print(f"evaluated    {s.candidates_evaluated}")
+    print(f"subprocesses {report.subprocess_count}")
+    print(f"memo hits    {report.cache_hits}")
+    if report.best_score is not None:
+        print(f"best score   {report.best_score:.6g} at {report.best_stage}")
+    if report.prefix_tokens:
+        print()
+        print("cacheable prefix:")
+        for model, tokens in sorted(report.prefix_tokens.items()):
+            print(f"  {model:<20} {tokens} tokens")
+    if report.gate_rejections:
+        print()
+        print("gate rejections (all typed -- none unhandled):")
+        for reason, count in sorted(report.gate_rejections.items(), key=lambda kv: -kv[1]):
+            print(f"  {reason:<24} {count}")
+    for pool_name, stats in (("sampler", s.sampler), ("evaluator", s.evaluator)):
+        if stats is not None:
+            print()
+            print(
+                f"{pool_name:<10} idle {stats.idle_fraction:.1%}  "
+                f"queue occupied {stats.queue_nonempty_fraction:.1%}  "
+                f"peak in-flight {stats.max_in_flight}/{stats.limit}"
+            )
+    if assert_m1:
+        print()
+        print("M1 criteria:")
+        for name, (ok, detail) in report.m1_criteria().items():
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name:<36} {detail}")
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    return asyncio.run(_run(args))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -37,6 +171,32 @@ def build_parser() -> argparse.ArgumentParser:
     db = sub.add_parser("db", help="schema management")
     db.add_argument("db_action", choices=["migrate", "status"], nargs="?", default="migrate")
     db.set_defaults(func=_cmd_db)
+
+    run = sub.add_parser("run", help="run a search")
+    run.add_argument("--task", default="circle_packing")
+    run.add_argument("--seed", type=int, default=0)
+    run.add_argument("--max-candidates", type=int, default=200)
+    run.add_argument("--budget-usd", type=float, default=1.0, help="hard ceiling; the run stops at 100%%")
+    run.add_argument("--wall-clock-s", type=float, default=None)
+    run.add_argument("--sampler-concurrency", type=int, default=8)
+    run.add_argument("--evaluator-concurrency", type=int, default=4)
+    run.add_argument(
+        "--tiers",
+        nargs="+",
+        default=["cheap"],
+        choices=sorted(_TIER_NAMES),
+        help="which model tiers may be used. Defaults to cheap only: tier choice is a spending decision, "
+        "so the expensive ones are opt-in rather than opt-out.",
+    )
+    run.add_argument("--adapter", default="fake", choices=["fake", "replay", "anthropic"])
+    run.add_argument("--cassette", default=None)
+    run.add_argument("--cache-namespace", default="")
+    run.add_argument("--stages", nargs="*", default=None)
+    run.add_argument("--work-root", default=None)
+    run.add_argument("--max-tokens", type=int, default=2048)
+    run.add_argument("--effort", default="medium")
+    run.add_argument("--assert-m1", action="store_true", help="exit non-zero if a milestone criterion fails")
+    run.set_defaults(func=_cmd_run)
 
     return parser
 
