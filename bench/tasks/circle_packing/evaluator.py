@@ -12,17 +12,35 @@ lives in contract.md -- this file is never shown to a model.
 
 The instance size comes from the shard, not the stage name, so the cascade's
 shape can change without touching the scoring logic.
+
+Two behavioural descriptors ride alongside the objective, for M2's MAP-Elites
+grid (see task.py's `descriptors=`). Both are computed from `parsed`, which is
+already fully validated and in hand at the point of a successful return, so
+they cost nothing beyond what the constraint checks already paid:
+
+  radius_cv    coefficient of variation of the radii. 0 for a uniform grid
+               (every circle the same size); higher for packings that mix
+               large interior circles with small ones filling the gaps.
+  wall_contact fraction of circles touching a wall of the unit square. High
+               for corner-first layouts that anchor on the boundary; low for
+               packings that stay interior.
+
+Only computed on success -- `EvalOutcome.failure` carries no metrics, so a
+failed candidate has no cell. That is correct: the archive holds programs that
+ran to a scoreable result, not attempts.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import pathlib
+import statistics
 
 from frontier.spec import EvalOutcome
 from frontier.types import FailureKind
 
 _EPS = 1e-9
+_WALL_CONTACT_TOL = 1e-6
 
 # Shard -> instance size. Stage 0 uses the trivial one purely to prove the
 # module imports and `pack` is callable; stage 2 uses the paper's n.
@@ -93,4 +111,20 @@ def evaluate(candidate, stage, shard_id, seed):
                     f"circles {i} and {j} overlap: dist={dist:.6f} < r_i+r_j={ri + rj:.6f}",
                 )
 
-    return EvalOutcome.success(total_radius=sum(r for _, _, r in parsed))
+    radii = [r for _, _, r in parsed]
+    total_radius = sum(radii)
+
+    mean_r = statistics.fmean(radii)
+    radius_cv = (statistics.pstdev(radii, mu=mean_r) / mean_r) if mean_r > 0 else 0.0
+
+    touching_wall = sum(
+        1
+        for x, y, r in parsed
+        if x - r <= _WALL_CONTACT_TOL
+        or y - r <= _WALL_CONTACT_TOL
+        or (1 - x) - r <= _WALL_CONTACT_TOL
+        or (1 - y) - r <= _WALL_CONTACT_TOL
+    )
+    wall_contact = touching_wall / len(parsed)
+
+    return EvalOutcome.success(total_radius=total_radius, radius_cv=radius_cv, wall_contact=wall_contact)

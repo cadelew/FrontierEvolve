@@ -11,13 +11,21 @@ corrupt it. An earlier version declared a MEASUREMENT stage over this same
 metric, which paid five times the cost to measure a variance that is zero by
 construction. Measurement-mode coverage lives in `sleep_probe`, which has an
 actual timing metric.
+
+`descriptors` declares a 4x4 MAP-Elites grid (M2) over two axes the evaluator
+computes alongside the objective -- see evaluator.py for what each measures
+and why they are free. Four bins per axis is deliberately coarse: at the run
+sizes affordable here (tens to low hundreds of candidates), a finer grid would
+mostly be empty cells. Both read from `s2_full`, the scoring stage, so a
+descriptor and the score it accompanies always describe the same run of the
+same instance.
 """
 
 from __future__ import annotations
 
 import pathlib
 
-from frontier.spec import MetricSpec, StageSpec, TaskSpec
+from frontier.spec import DescriptorSpec, MetricSpec, StageSpec, TaskSpec
 from frontier.types import MetricDirection
 
 _HERE = pathlib.Path(__file__).parent
@@ -31,6 +39,10 @@ SPEC = TaskSpec(
     ),
     evaluator_path=_HERE / "evaluator.py",
     metrics=(MetricSpec("total_radius", MetricDirection.MAXIMIZE),),
+    descriptors=(
+        DescriptorSpec("radius_cv", edges=(0.02, 0.10, 0.25)),
+        DescriptorSpec("wall_contact", edges=(0.25, 0.50, 0.75)),
+    ),
     stages=(
         # Stage 0: does it import and is `pack` callable at all? Declares
         # independence from both shard and seed, so one evaluation of a given
@@ -61,6 +73,6 @@ SPEC = TaskSpec(
         ),
     ),
     deterministic=True,
-    evaluator_version="2",
+    evaluator_version="3",  # bumped: the evaluator now also emits radius_cv/wall_contact
     required_symbols=("pack",),
 )

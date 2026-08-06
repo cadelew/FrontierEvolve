@@ -49,6 +49,53 @@ class MetricSpec:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class DescriptorSpec:
+    """One axis of a MAP-Elites grid.
+
+    A descriptor is a metric name, not a new evaluator concept -- it rides the
+    same channel as any other metric (`EvalOutcome.success(**metrics)`), so
+    declaring one requires no schema change and no new plumbing between the
+    evaluator and the database. What makes a metric a *descriptor* rather than
+    an objective is purely that something bins it into `edges` and uses the
+    bin as a grid coordinate instead of a score to maximize.
+
+    `edges` are ascending bin boundaries, producing `len(edges) + 1` bins (the
+    two open-ended outer bins included). Four edges means five bins; keep this
+    small on purpose -- at the run sizes affordable here (tens to low hundreds
+    of candidates), a fine grid is mostly empty cells, and an archive that is
+    90% holes conveys nothing a plain list wouldn't.
+    """
+
+    name: str
+    edges: tuple[float, ...]
+    stage: str | None = None
+    """Which stage's value to read. None means the task's scoring stage --
+    the same stage the objective is read from, so a descriptor and the score
+    it accompanies always describe the same run of the program."""
+
+    def __post_init__(self) -> None:
+        if len(self.edges) < 1:
+            raise ValueError(f"descriptor {self.name!r}: needs at least one bin edge")
+        if list(self.edges) != sorted(self.edges):
+            raise ValueError(f"descriptor {self.name!r}: edges must be ascending, got {self.edges!r}")
+
+    @property
+    def bins(self) -> int:
+        return len(self.edges) + 1
+
+    def bin_of(self, value: float) -> int:
+        """Which of `self.bins` bins `value` falls into, by linear scan.
+
+        `edges` has at most a handful of entries by design, so bisect would be
+        premature -- this is never the hot path.
+        """
+        for i, edge in enumerate(self.edges):
+            if value < edge:
+                return i
+        return len(self.edges)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class StageSpec:
     """One step of a task's evaluation cascade.
 
@@ -135,6 +182,10 @@ class TaskSpec:
     docstrings, which a candidate could in principle read via __doc__ — rare,
     but a task that does so must be able to opt out rather than silently
     share a memo row with a semantically different program."""
+    descriptors: tuple[DescriptorSpec, ...] = ()
+    """The axes of a MAP-Elites grid over this task's candidates. Empty means
+    no grid -- a task opts in by declaring these, and nothing about M1's
+    best-so-far behaviour changes for a task that doesn't."""
 
     def __post_init__(self) -> None:
         if self.normalization not in ("ast", "exact"):
@@ -151,6 +202,12 @@ class TaskSpec:
             raise ValueError(f"task {self.name!r}: duplicate stage names in {stage_names}")
         if not self.evaluator_path.exists():
             raise ValueError(f"task {self.name!r}: evaluator_path does not exist: {self.evaluator_path}")
+        descriptor_names = [d.name for d in self.descriptors]
+        if len(descriptor_names) != len(set(descriptor_names)):
+            raise ValueError(f"task {self.name!r}: duplicate descriptor names in {descriptor_names}")
+        for d in self.descriptors:
+            if d.stage is not None:
+                self.stage(d.stage)  # raises KeyError with a useful message if unknown
 
     def metric_direction(self, name: str) -> MetricDirection:
         for m in self.metrics:
