@@ -933,3 +933,168 @@ async def test_archive_health_counts_inspired_by_edges(graph):
     async with graph.tx() as cx:
         health = await q.archive_health(cx, run_id, task_name="circle_packing", stage="s2_full")
     assert health.inspired_by_edges == 1
+
+
+# -- the scheduler (M3) -------------------------------------------------------
+
+
+async def test_set_action_reward_persists_the_value(graph):
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        action_id = await q.insert_action(cx, run_id=run_id, seq=next(_seq_counter), kind="generate")
+        await q.set_action_reward(cx, action_id, 0.25)
+        row = await (await cx.execute("SELECT reward FROM action WHERE id = %s", (action_id,))).fetchone()
+    assert row["reward"] == pytest.approx(0.25)
+
+
+async def _child_with_strategy(
+    graph, run_id, *, mode, tier, recipe, parent_score, child_score, cost_usd=decimal.Decimal("0.01"), reward=None
+) -> uuid.UUID:
+    """Like `_child_of`, but records `mode`/`tier` on the producing action so
+    `strategy_stats` has something to group by, and optionally a reward."""
+    async with graph.tx() as cx:
+        parent = await q.insert_candidate(
+            cx,
+            run_id=run_id,
+            generation=0,
+            exact_hash=f"sha256:{uuid.uuid4().hex}",
+            norm_hash=f"ast1:{uuid.uuid4().hex}",
+            source_hash=f"sha256:{uuid.uuid4().hex}",
+        )
+        parent_inputs = _key_inputs(norm_hash=f"ast1:{uuid.uuid4().hex}")
+        parent_eval, _ = await q.upsert_evaluation(
+            cx,
+            key=cache_key(parent_inputs),
+            inputs=parent_inputs,
+            run_id=run_id,
+            result=_ok_result(metrics=(Metric(name="total_radius", mean=parent_score, variance=0.0, n=1),)),
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=parent,
+            dst_type="evaluation",
+            dst_id=parent_eval,
+        )
+
+        child = await q.insert_candidate(
+            cx,
+            run_id=run_id,
+            generation=1,
+            exact_hash=f"sha256:{uuid.uuid4().hex}",
+            norm_hash=f"ast1:{uuid.uuid4().hex}",
+            source_hash=f"sha256:{uuid.uuid4().hex}",
+        )
+        child_inputs = _key_inputs(norm_hash=f"ast1:{uuid.uuid4().hex}")
+        child_eval, _ = await q.upsert_evaluation(
+            cx,
+            key=cache_key(child_inputs),
+            inputs=child_inputs,
+            run_id=run_id,
+            result=_ok_result(metrics=(Metric(name="total_radius", mean=child_score, variance=0.0, n=1),)),
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=child,
+            dst_type="evaluation",
+            dst_id=child_eval,
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="derived_from",
+            src_type="candidate",
+            src_id=child,
+            dst_type="candidate",
+            dst_id=parent,
+        )
+
+        action_id = await q.insert_action(
+            cx, run_id=run_id, seq=next(_seq_counter), kind="generate", mode=mode, tier=tier, context_recipe=recipe
+        )
+        await q.complete_action(cx, action_id, cost_usd=cost_usd)
+        await q.link_action_candidate(cx, action_id, child)
+        if reward is not None:
+            await q.set_action_reward(cx, action_id, reward)
+    return child
+
+
+async def test_strategy_stats_groups_by_mode_tier_and_recipe(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _child_with_strategy(
+        graph, run_id, mode="refine", tier="cheap", recipe="top_k", parent_score=1.0, child_score=2.0, reward=1.0
+    )
+    await _child_with_strategy(
+        graph, run_id, mode="refine", tier="cheap", recipe="top_k", parent_score=1.0, child_score=0.5, reward=0.0
+    )
+    await _child_with_strategy(
+        graph, run_id, mode="explore", tier="strong", recipe="top_k", parent_score=1.0, child_score=1.5, reward=0.5
+    )
+
+    async with graph.tx() as cx:
+        stats = await q.strategy_stats(
+            cx,
+            run_id=run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+
+    by_key = {(s.mode, s.tier, s.recipe): s for s in stats}
+    refine_cheap = by_key[("refine", "cheap", "top_k")]
+    assert refine_cheap.children == 2
+    assert refine_cheap.improved == 1
+    assert refine_cheap.mean_reward == pytest.approx(0.5)
+
+    explore_strong = by_key[("explore", "strong", "top_k")]
+    assert explore_strong.children == 1
+    assert explore_strong.mean_reward == pytest.approx(0.5)
+
+
+async def test_strategy_stats_mean_reward_is_none_when_never_recorded(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _child_with_strategy(
+        graph, run_id, mode="refine", tier="cheap", recipe="best_only", parent_score=1.0, child_score=2.0, reward=None
+    )
+
+    async with graph.tx() as cx:
+        stats = await q.strategy_stats(
+            cx,
+            run_id=run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+    assert stats[0].mean_reward is None
+
+
+async def test_strategy_stats_honours_minimize_direction(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _child_with_strategy(
+        graph, run_id, mode="refine", tier="cheap", recipe="near_miss", parent_score=5.0, child_score=2.0, reward=1.0
+    )
+
+    async with graph.tx() as cx:
+        stats = await q.strategy_stats(
+            cx,
+            run_id=run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MINIMIZE,
+        )
+    assert stats[0].improved == 1
+    assert stats[0].mean_delta == pytest.approx(3.0)

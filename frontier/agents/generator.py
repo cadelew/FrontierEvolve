@@ -30,6 +30,12 @@ class GenerateJob:
     mode: Mode
     attempt: int = 0
     feedback: EvalFeedback | None = None
+    # Set when a scheduler (frontier.control.sched) has already picked the
+    # tier jointly with the mode -- M3's arms are (mode, tier) pairs, so
+    # letting the router re-derive tier from mode alone here would silently
+    # discard half of that decision. None preserves M1/M2 behaviour: the
+    # router picks tier from `mode` and `attempt` alone.
+    tier: Tier | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -68,10 +74,12 @@ class Generator:
         self.allowed_tiers = allowed_tiers or frozenset(Tier)
 
     async def generate(self, job: GenerateJob) -> GenerateOutcome:
-        tier = self.router.select(mode=job.mode, attempt=job.attempt)
+        tier = job.tier if job.tier is not None else self.router.select(mode=job.mode, attempt=job.attempt)
 
         # A blocked provider must not stall the pool: an idle sampler is a
-        # throughput bug, not merely an error.
+        # throughput bug, not merely an error. Applies regardless of where
+        # `tier` came from -- a scheduler's pick is no more entitled to a
+        # broken tier than the static router's.
         if self.breaker.is_open(tier):
             shed = self.breaker.shed(tier, allowed=self.allowed_tiers)
             if shed is None:

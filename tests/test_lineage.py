@@ -627,3 +627,110 @@ async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_bes
     assert harness.last_feedback.score != running_best, (
         "feedback must report this candidate's own score, not the archive's running best"
     )
+
+
+# -- M3: RECOMBINE as a live mode ---------------------------------------------
+
+
+async def test_a_real_run_writes_combines_edges_for_recombine_candidates(graph, tmp_path):
+    """RECOMBINE is now in the cold-start rotation (_COLD_START_MODES), so an
+    ordinary run exercises it without any special setup. TopK guarantees
+    context once the archive holds 2+ elites, so some RECOMBINE-mode
+    candidate in a large enough run must have something to combine from."""
+    import pathlib
+
+    from frontier.context import TopK
+    from frontier.control.loop import RunConfig
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Mode, Tier
+    from frontier.run import execute_run, seed_program
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=2),
+        config=RunConfig(
+            max_candidates=40,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        cache_namespace="recombine",
+        stages=("s0_import",),
+        recipe=TopK(k=3),
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+
+    async with graph.tx() as cx:
+        modes_used = await (
+            await cx.execute(
+                "SELECT DISTINCT mode FROM action WHERE run_id = %s AND kind = 'generate'", (report.run_id,)
+            )
+        ).fetchall()
+        combines = await (
+            await cx.execute(
+                "SELECT e.src_id, a.mode FROM edge e "
+                "JOIN action a ON a.candidate_id = e.src_id AND a.run_id = e.run_id "
+                "WHERE e.run_id = %s AND e.kind = 'combines'",
+                (report.run_id,),
+            )
+        ).fetchall()
+
+    modes = {r["mode"] for r in modes_used}
+    assert Mode.RECOMBINE.value in modes, "RECOMBINE never ran -- the cold-start rotation should include it"
+    assert combines, "no combines edges were written by a run large enough for RECOMBINE to have context"
+    assert all(r["mode"] == Mode.RECOMBINE.value for r in combines), (
+        "a combines edge was written by a non-RECOMBINE action"
+    )
+
+
+async def test_combines_is_not_written_for_other_modes(graph, tmp_path):
+    """A REFINE or EXPLORE candidate is a plain patch of one base, not a
+    merge -- it must not pick up a combines edge just because the archive
+    happened to have context available."""
+    import pathlib
+
+    from frontier.context import TopK
+    from frontier.control.loop import RunConfig
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Mode, Tier
+    from frontier.run import execute_run, seed_program
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=2),
+        config=RunConfig(
+            max_candidates=40,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        cache_namespace="no-combine-leak",
+        stages=("s0_import",),
+        recipe=TopK(k=3),
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+
+    async with graph.tx() as cx:
+        leaked = await (
+            await cx.execute(
+                "SELECT count(*) AS n FROM edge e "
+                "JOIN action a ON a.candidate_id = e.src_id AND a.run_id = e.run_id "
+                "WHERE e.run_id = %s AND e.kind = 'combines' AND a.mode != %s",
+                (report.run_id, Mode.RECOMBINE.value),
+            )
+        ).fetchone()
+    assert leaked["n"] == 0

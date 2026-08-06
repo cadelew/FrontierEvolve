@@ -1,0 +1,12 @@
+-- M3: the frontier scheduler.
+--
+-- One column. `mode`, `tier`, `context_recipe`, `cost_usd`, and `propensity`
+-- already exist on `action` (the last two since 0001, never written to) --
+-- everything the strategy table (docs/plan.md:160) groups and normalizes by
+-- is already there except the outcome itself.
+--
+-- `reward` is stored rather than derived from final archive state because
+-- "was this admitted *at the time*" is temporal: an elite that is later
+-- displaced by a stronger candidate must still be scored as the admission it
+-- was when the bandit needed to know.
+ALTER TABLE action ADD COLUMN reward DOUBLE PRECISION;

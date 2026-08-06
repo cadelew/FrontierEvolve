@@ -887,3 +887,244 @@ async def archive_health(
     ).fetchone()
     assert row is not None
     return ArchiveHealth(candidates_missing_cell_or_recipe=row["missing"], inspired_by_edges=row["inspired"])
+
+
+# -- the scheduler (M3) ------------------------------------------------------
+
+
+async def set_action_reward(cx: psycopg.AsyncConnection[DictRow], action_id: uuid.UUID, reward: float) -> None:
+    """Record the bandit's observed reward for a `generate` action.
+
+    Written separately from `complete_action`, and later: `complete_action`
+    fires right after the LLM reply, before the gate has run and long before
+    the candidate (if any) has been evaluated. Reward depends on both --
+    `frontier.control.sched.reward_for` needs to know whether the candidate
+    was admitted to the archive -- so it can only be known once
+    `RunHarness._register_result` has called `Archive.consider`.
+    """
+    await cx.execute("UPDATE action SET reward = %s WHERE id = %s", (reward, action_id))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class StrategyStats:
+    """`recipe_attribution` generalized to the full `(mode, tier,
+    context_recipe)` tuple -- the credit-assignment table
+    [docs/plan.md:160] names as the `strategy` node type: `(mode, model,
+    context_recipe, feature_region) -> outcome stats`.
+
+    `mean_reward` is the bandit's own signal (`action.reward`, written by
+    `set_action_reward`); `mean_delta`/`improved` are the score-based
+    signal `recipe_attribution` already reports. Carrying both lets a
+    caller check whether the bandit's proxy (admission, cost-normalized)
+    agrees with the ground truth (did the score actually improve) --
+    they are not required to move together, and a strategy that diverges
+    is itself worth seeing.
+    """
+
+    mode: str
+    tier: str
+    recipe: str
+    children: int
+    improved: int
+    mean_delta: float
+    mean_reward: float | None
+    cost_usd: decimal.Decimal
+    duplicates: int
+
+    @property
+    def improvement_rate(self) -> float:
+        return self.improved / self.children if self.children else 0.0
+
+    @property
+    def improvement_per_dollar(self) -> float:
+        return self.improved / float(self.cost_usd) if self.cost_usd else 0.0
+
+
+async def strategy_stats(
+    cx: psycopg.AsyncConnection[DictRow],
+    *,
+    run_id: uuid.UUID | None = None,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection = MetricDirection.MAXIMIZE,
+) -> list[StrategyStats]:
+    """The scheduler's own credit-assignment table, read back out.
+
+    Same three-pass shape as `recipe_attribution` (spend, duplicates,
+    improvement), grouped by `(mode, tier, context_recipe)` instead of
+    `context_recipe` alone, plus a fourth signal folded into the spend pass:
+    each group's mean observed `reward`. Kept a query rather than a
+    materialized table for the same reason as the archive and
+    `recipe_attribution` -- a persisted second source of truth for "which
+    arm is winning" is a consistency bug waiting to happen, and the live
+    bandit state this mirrors is per-run and already decaying in memory.
+
+    Not implemented by refactoring `recipe_attribution` to share SQL: the
+    two queries group by different keys and will keep evolving separately
+    (this one gains `feature_region` when M4's islands land), so a shared
+    helper would be abstracting two things that only look alike today.
+    """
+    scope = "AND a.run_id = %(run_id)s" if run_id is not None else ""
+    params: dict[str, Any] = {"task_name": task_name, "metric": metric, "stage": stage}
+    if run_id is not None:
+        params["run_id"] = run_id
+
+    cost_rows = await (
+        await cx.execute(
+            f"""
+            SELECT a.mode, a.tier, a.context_recipe AS recipe,
+                   sum(a.cost_usd) AS cost_usd, avg(a.reward) AS mean_reward
+              FROM action a
+              JOIN run r ON r.id = a.run_id
+             WHERE a.kind = 'generate' AND a.mode IS NOT NULL AND a.tier IS NOT NULL
+               AND a.context_recipe IS NOT NULL AND r.task_name = %(task_name)s {scope}
+             GROUP BY a.mode, a.tier, a.context_recipe
+            """,
+            params,
+        )
+    ).fetchall()
+
+    rejection_rows = await (
+        await cx.execute(
+            f"""
+            SELECT a.mode, a.tier, a.context_recipe AS recipe, count(*) AS n
+              FROM event e
+              JOIN action a ON a.run_id = e.run_id AND a.seq = (e.payload ->> 'seq')::bigint
+              JOIN run r ON r.id = a.run_id
+             WHERE e.kind = 'gate_rejected'
+               AND e.payload ->> 'reason' IN ('duplicate_exact', 'duplicate_normalized')
+               AND a.mode IS NOT NULL AND a.tier IS NOT NULL AND a.context_recipe IS NOT NULL
+               AND r.task_name = %(task_name)s {scope}
+             GROUP BY a.mode, a.tier, a.context_recipe
+            """,
+            params,
+        )
+    ).fetchall()
+
+    child_rows = await (
+        await cx.execute(
+            f"""
+            SELECT a.mode, a.tier, a.context_recipe AS recipe,
+                   (ce.metrics -> %(metric)s ->> 'mean')::float8 AS child_score,
+                   (pe.metrics -> %(metric)s ->> 'mean')::float8 AS parent_score
+              FROM action a
+              JOIN run r ON r.id = a.run_id
+              JOIN candidate c ON c.id = a.candidate_id
+              JOIN edge df ON df.src_id = c.id AND df.kind = 'derived_from'
+              JOIN edge cev ON cev.src_id = c.id AND cev.kind = 'evaluated_by'
+              JOIN evaluation ce ON ce.id = cev.dst_id AND ce.task_name = %(task_name)s AND ce.stage = %(stage)s
+              JOIN edge pev ON pev.src_id = df.dst_id AND pev.kind = 'evaluated_by'
+              JOIN evaluation pe ON pe.id = pev.dst_id AND pe.task_name = %(task_name)s AND pe.stage = %(stage)s
+             WHERE a.kind = 'generate' AND a.mode IS NOT NULL AND a.tier IS NOT NULL
+               AND a.context_recipe IS NOT NULL AND r.task_name = %(task_name)s {scope}
+               AND ce.metrics ? %(metric)s AND pe.metrics ? %(metric)s
+            """,
+            params,
+        )
+    ).fetchall()
+
+    costs: dict[tuple[str, str, str], decimal.Decimal] = {}
+    mean_rewards: dict[tuple[str, str, str], float | None] = {}
+    for r in cost_rows:
+        key = (r["mode"], r["tier"], r["recipe"])
+        costs[key] = r["cost_usd"]
+        mean_rewards[key] = float(r["mean_reward"]) if r["mean_reward"] is not None else None
+
+    duplicates: dict[tuple[str, str, str], int] = {(r["mode"], r["tier"], r["recipe"]): r["n"] for r in rejection_rows}
+
+    by_key: dict[tuple[str, str, str], list[float]] = {}
+    for r in child_rows:
+        key = (r["mode"], r["tier"], r["recipe"])
+        delta = r["child_score"] - r["parent_score"]
+        if direction is MetricDirection.MINIMIZE:
+            delta = -delta
+        by_key.setdefault(key, []).append(delta)
+
+    keys = set(costs) | set(duplicates) | set(by_key)
+    return [
+        StrategyStats(
+            mode=mode,
+            tier=tier,
+            recipe=recipe,
+            children=len(by_key.get((mode, tier, recipe), [])),
+            improved=sum(1 for d in by_key.get((mode, tier, recipe), []) if d > 0),
+            mean_delta=statistics.fmean(by_key[(mode, tier, recipe)]) if by_key.get((mode, tier, recipe)) else 0.0,
+            mean_reward=mean_rewards.get((mode, tier, recipe)),
+            cost_usd=costs.get((mode, tier, recipe), decimal.Decimal(0)),
+            duplicates=duplicates.get((mode, tier, recipe), 0),
+        )
+        for mode, tier, recipe in sorted(keys)
+    ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SchedulerHistoryRow:
+    mode: str
+    tier: str
+    cost_usd: decimal.Decimal
+    reward: float
+
+
+async def scheduler_history(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> list[SchedulerHistoryRow]:
+    """Every completed `generate` action's `(mode, tier, cost, reward)`, in
+    the order they happened -- for replaying a bandit's state on `--resume`,
+    the same way `archive_rows` lets the archive rebuild instead of starting
+    over.
+
+    Only rows with a recorded reward are included. `set_action_reward` is
+    written exactly once a pull's outcome is known; its absence means either
+    the pull never got the chance to observe one (a process crash between
+    generating and evaluating) or the row predates M3. Either way, treating
+    a missing reward as 0 would invent an observation and corrupt the
+    discounted estimate with data that was never actually seen.
+    """
+    rows = await (
+        await cx.execute(
+            """
+            SELECT mode, tier, cost_usd, reward FROM action
+             WHERE run_id = %s AND kind = 'generate' AND mode IS NOT NULL AND tier IS NOT NULL
+               AND reward IS NOT NULL
+             ORDER BY seq
+            """,
+            (run_id,),
+        )
+    ).fetchall()
+    return [
+        SchedulerHistoryRow(mode=r["mode"], tier=r["tier"], cost_usd=r["cost_usd"], reward=r["reward"]) for r in rows
+    ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class BanditHealth:
+    """The logging-contract checks `--assert-m3` reports: every bandit-driven
+    action's propensity/reward pair resolved, and explore's real spend
+    share -- the ground truth the explore floor exists to guarantee, read
+    directly rather than inferred from `RunHarness.explore_floor_triggers`
+    (which counts interventions, not the outcome those interventions
+    produce)."""
+
+    unresolved: int
+    explore_spend_fraction: float | None
+
+
+async def bandit_health(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> BanditHealth:
+    row = await (
+        await cx.execute(
+            """
+            SELECT
+                (SELECT count(*) FROM action
+                  WHERE run_id = %(run_id)s AND kind = 'generate'
+                    AND propensity IS NOT NULL AND reward IS NULL) AS unresolved,
+                (SELECT sum(cost_usd) FROM action
+                  WHERE run_id = %(run_id)s AND kind = 'generate' AND cost_usd > 0) AS total_cost,
+                (SELECT sum(cost_usd) FROM action
+                  WHERE run_id = %(run_id)s AND kind = 'generate' AND cost_usd > 0 AND mode = 'explore') AS explore_cost
+            """,
+            {"run_id": run_id},
+        )
+    ).fetchone()
+    assert row is not None
+    total = row["total_cost"]
+    fraction = float(row["explore_cost"] or 0) / float(total) if total else None
+    return BanditHealth(unresolved=row["unresolved"], explore_spend_fraction=fraction)

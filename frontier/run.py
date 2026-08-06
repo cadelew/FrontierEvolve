@@ -3,11 +3,13 @@
 Everything here is plumbing between components that are tested on their own.
 Through M1 the only judgement it made was parent selection, and that judgement
 was the simplest thing that works: best-so-far, with a round-robin over modes
-for cold start. M2 replaces "best-so-far" with an archive and a pluggable
+for cold start. M2 replaced "best-so-far" with an archive and a pluggable
 `ContextRecipe` (`frontier.context`) -- selecting *which* programs a Generator
-sees is now a real decision, delegated rather than hardcoded here. Mode
-selection is still round-robin; a scheduler that ranks heterogeneous actions
-by expected value per dollar is M3.
+sees became a real decision, delegated rather than hardcoded here. M3 replaces
+the round-robin itself: `next_job` asks a `DiscountedUCB` (`frontier.control.sched`)
+which `(mode, tier)` arm to pull, by default falling back to the old rotation
+and `StaticRouter` unchanged -- the bandit is opt-in (`--scheduler bandit`),
+never the only path.
 """
 
 from __future__ import annotations
@@ -23,9 +25,18 @@ from typing import Any
 from frontier.agents.gate import Gate, SeenIndex
 from frontier.agents.generator import GenerateJob, Generator
 from frontier.archive import Archive, Elite, build_grid
-from frontier.context import BestOnly, ContextRecipe
+from frontier.context import BestOnly, CellNeighbours, ContextRecipe
 from frontier.control.loop import Controller, EvalJob, RunConfig, RunSummary
 from frontier.control.loop import GenerateJob as ControllerJob
+from frontier.control.sched import (
+    ArchiveAdmissionVerifyPolicy,
+    Arm,
+    CostTracker,
+    DiscountedUCB,
+    ScheduledPick,
+    VerifyPolicy,
+    reward_for,
+)
 from frontier.eval.cascade import Cascade, CascadeResult, MemoStore, SourceMaterializer
 from frontier.eval.key import HARNESS_VERSION, runtime_image
 from frontier.eval.local import LocalRunner
@@ -41,8 +52,11 @@ from frontier.spec import TaskSpec
 from frontier.store import ContentStore
 
 # Cold start: no statistics exist, so cycle the modes rather than pretending
-# to choose. The bandit that replaces this is M3.
-_COLD_START_MODES = (Mode.REFINE, Mode.REFINE, Mode.REFINE, Mode.EXPLORE)
+# to choose. The bandit that replaces this is M3 -- and until PR4 wires it
+# in, this rotation *is* mode selection, which is why RECOMBINE is in it:
+# it needs to actually run somewhere before there is a bandit to learn it's
+# worth running. DEBUG stays out; it needs the failure-retry loop (M4).
+_COLD_START_MODES = (Mode.REFINE, Mode.REFINE, Mode.EXPLORE, Mode.RECOMBINE)
 
 
 @dataclasses.dataclass
@@ -65,6 +79,16 @@ class RunReport:
     candidates_missing_cell_or_recipe: int = 0
     inspired_by_edges: int = 0
     recipe_children: int = 0
+    scheduler: str = "static"
+    arm_distribution: dict[str, int] = dataclasses.field(default_factory=dict)
+    archive_admission_rate: float | None = None
+    explore_floor_triggers: int = 0
+    diversity_floor_triggers: int = 0
+    verified_count: int = 0
+    verify_failures: int = 0
+    unresolved_bandit_actions: int = 0
+    explore_spend_fraction: float | None = None
+    arms_missing_from_strategy_stats: int = 0
 
     @property
     def sampler_bound(self) -> bool:
@@ -184,6 +208,53 @@ class RunReport:
             ),
         }
 
+    def m3_criteria(self) -> dict[str, tuple[bool, str]]:
+        """`--assert-m3`'s checks. The first is the milestone's own stated
+        validation criterion ([docs/plan.md:498](docs/plan.md:498)): "bandit
+        converges to a non-uniform arm distribution on a task with a
+        known-best mode." The rest are the logging contract that makes a
+        converged distribution *auditable* rather than merely observed --
+        every pull resolving to a reward, the explore floor's outcome (not
+        just its intervention count) holding, and `strategy_stats` actually
+        covering what was pulled.
+
+        Meaningful primarily against a task with a real reward differential
+        between arms, such as PR7's `ModeBiasedAdapter` or a live run --
+        `--scheduler static` or a task where no mode is genuinely better
+        will correctly show 0 pulls or a non-discriminating distribution,
+        the same honesty `m1_criteria`/`m2_criteria` already practice.
+        """
+        dist = self.arm_distribution
+        total_pulls = sum(dist.values())
+        if len(dist) > 1 and total_pulls > 0:
+            expected_share = 1.0 / len(dist)
+            max_share = max(dist.values()) / total_pulls
+            non_uniform = max_share > expected_share * 1.15
+            distribution_detail = f"busiest arm {max_share:.1%} of {total_pulls} pulls vs {expected_share:.1%} uniform"
+        else:
+            non_uniform = False
+            distribution_detail = f"{total_pulls} pulls across {len(dist)} arms -- too few to judge"
+
+        explore_detail = (
+            f"{self.explore_spend_fraction:.1%}" if self.explore_spend_fraction is not None else "n/a -- no spend yet"
+        )
+
+        return {
+            "arm_distribution_is_non_uniform": (non_uniform, distribution_detail),
+            "every_bandit_pull_resolved_to_a_reward": (
+                self.unresolved_bandit_actions == 0,
+                f"{self.unresolved_bandit_actions} generate actions carry a propensity but never resolved a reward",
+            ),
+            "explore_floor_was_honoured": (
+                self.explore_spend_fraction is None or self.explore_spend_fraction >= 0.20,
+                f"explore's spend share: {explore_detail}",
+            ),
+            "strategy_stats_covers_every_exercised_arm": (
+                self.arms_missing_from_strategy_stats == 0,
+                f"{self.arms_missing_from_strategy_stats} exercised arms have no strategy_stats row",
+            ),
+        }
+
 
 class RunHarness:
     """Holds the collaborators one run needs and exposes the two callbacks the
@@ -205,6 +276,8 @@ class RunHarness:
         stages: tuple[str, ...] | None = None,
         recipe: ContextRecipe | None = None,
         seed: int = 0,
+        scheduler: DiscountedUCB | None = None,
+        verify_policy: VerifyPolicy | None = None,
     ) -> None:
         self.task = task
         self.graph = graph
@@ -215,6 +288,39 @@ class RunHarness:
         # a task or run that never opts into a recipe sees no change.
         self.recipe = recipe if recipe is not None else BestOnly()
         self._rng = random.Random(seed)
+
+        # None (the default, "--scheduler static") reproduces M1/M2 exactly:
+        # next_job cycles _COLD_START_MODES and Generator's own StaticRouter
+        # picks tier from mode alone. A bandit is opt-in and never the only
+        # path -- see build_scheduler.
+        self.scheduler = scheduler
+        self.cost_tracker = CostTracker() if scheduler is not None else None
+        # Bridges generate() (where an arm is picked and its cost is known)
+        # to _register_result() (where, possibly many actions later, the
+        # candidate's evaluation resolves and the reward becomes knowable).
+        # Keyed by candidate_id and popped on use, mirroring patch_depths/
+        # generations below.
+        self._arm_of: dict[uuid.UUID, Arm] = {}
+        self._action_of: dict[uuid.UUID, uuid.UUID] = {}
+        self._cost_of: dict[uuid.UUID, decimal.Decimal] = {}
+        # R2 (the archive's admission rate may be too sparse a reward):
+        # measured, not assumed. Counts every candidate that reached
+        # Archive.consider (self.result.ok, in-grid, metric present)
+        # against how many of those were actually admitted.
+        self._archive_considerations = 0
+        self._archive_admissions = 0
+        # The anti-collapse floors (docs/plan.md:387): reward-per-dollar
+        # structurally favours cheap micro-refinements forever, so these two
+        # reservations are checked before the bandit and override it.
+        # _total_actions/_diversity_actions track the diversity floor's own
+        # fraction directly (spend doesn't apply to it -- it's a per-action
+        # quota, not a per-dollar one); the explore floor reads its fraction
+        # from cost_tracker instead, since 25% of *spend* is the plan's
+        # literal unit for it.
+        self._total_actions = 0
+        self._diversity_actions = 0
+        self.explore_floor_triggers = 0
+        self.diversity_floor_triggers = 0
 
         contract_path = task.evaluator_path.parent / "contract.md"
         contract = contract_path.read_text() if contract_path.exists() else task.description
@@ -230,15 +336,6 @@ class RunHarness:
             allowed_tiers=allowed_tiers,
         )
         self.gate = Gate(task, SeenIndex())
-        self.cascade = Cascade(
-            task=task,
-            runner=LocalRunner(store=store, work_root=work_root / "eval", machine_class=machine_class),
-            memo=MemoStore(
-                graph, run_id=run_id, task=task, machine_class=machine_class, cache_namespace=cache_namespace
-            ),
-            materializer=SourceMaterializer(work_root / "materialized"),
-            stages=stages,
-        )
 
         self.allowed_tiers = allowed_tiers
         self.seed_source = seed_source
@@ -252,12 +349,42 @@ class RunHarness:
         # is never the objective even if it is the last one running.
         selected = [st for st in task.stages if stages is None or st.name in stages]
         scoring = [st.name for st in selected if not st.verification]
+        verification = [st.name for st in selected if st.verification]
         if not scoring:
             raise ValueError(
                 f"task {task.name!r}: the selected stages are all verification-only, "
                 "so there is nothing for the search to optimize against"
             )
         self.scoring_stage = scoring[-1]
+
+        runner = LocalRunner(store=store, work_root=work_root / "eval", machine_class=machine_class)
+        memo = MemoStore(graph, run_id=run_id, task=task, machine_class=machine_class, cache_namespace=cache_namespace)
+        materializer = SourceMaterializer(work_root / "materialized")
+        self.verify_policy = verify_policy if verify_policy is not None else ArchiveAdmissionVerifyPolicy()
+        self.verified_count = 0
+        self.verify_failures = 0
+        if scheduler is not None and verification:
+            # `Cascade.__init__`'s own docstring named this gap: "which
+            # candidates deserve held-out verification is a scheduler
+            # question, and the scheduler is M3." The main cascade now runs
+            # scoring stages only -- a later-stage failure can no longer sink
+            # `CascadeResult.ok` for a candidate whose score was already
+            # known good, which was silently possible before this (M2's live
+            # run found exactly that pattern: an 'ok' scoring evaluation and
+            # a 'failed' one on the same candidate, with no cell). Gated on
+            # `scheduler is not None` rather than applying unconditionally:
+            # `--scheduler static` must keep reproducing M1/M2's behaviour
+            # exactly, and that includes a holdout failure sinking the whole
+            # result -- changing it is new M3 policy, not a retroactive fix.
+            self.cascade = Cascade(
+                task=task, runner=runner, memo=memo, materializer=materializer, stages=tuple(scoring)
+            )
+            self.verify_cascade: Cascade | None = Cascade(
+                task=task, runner=runner, memo=memo, materializer=materializer, stages=tuple(verification)
+            )
+        else:
+            self.cascade = Cascade(task=task, runner=runner, memo=memo, materializer=materializer, stages=stages)
+            self.verify_cascade = None
 
         # build_grid reads TaskSpec.scoring_stage, which is computed over
         # *all* of a task's stages -- not the possibly-narrower `selected`
@@ -279,6 +406,17 @@ class RunHarness:
         archive member's score was necessarily read from this stage, since
         that is the only stage `Grid` reads descriptor values from."""
         return self.scoring_stage if self.archive.best() is not None else None
+
+    @property
+    def archive_admission_rate(self) -> float | None:
+        """`None` before anything reached `Archive.consider` -- distinct from
+        0.0, which would otherwise be indistinguishable from "considered
+        many, admitted none." The bandit's reward is this rate scaled by
+        cost; if it stays low across a real run, R2 is confirmed and the
+        reward needs a denser signal blended in (M3's own risk note)."""
+        if self._archive_considerations == 0:
+            return None
+        return self._archive_admissions / self._archive_considerations
 
     async def seed(self) -> None:
         """Record and score the starting program.
@@ -336,8 +474,14 @@ class RunHarness:
         that machinery belongs to the queue-and-worker model `claim_ready_actions`
         exists for, not the in-process controller this harness drives.
         Called anyway so a worker pool adopting leases later gets crash
-        recovery for free on resume, rather than it being added when M3
-        happens to need it.
+        recovery for free on resume, rather than it being added later.
+
+        A third thing rebuilds when a scheduler is active: its bandit state,
+        replayed in the order the pulls actually happened
+        (`scheduler_history`, ordered by `seq`) so discounting decays exactly
+        as if the process had never restarted. `CostTracker`'s running means
+        are replayed alongside it, since `reward_for`'s normalization depends
+        on them being primed before the run continues.
         """
         direction = self.task.metric_direction(self.task.metrics[0].name)
         async with self.graph.tx() as cx:
@@ -366,57 +510,138 @@ class RunHarness:
                         patch_depth=row.patch_depth,
                     )
                 )
+            if self.scheduler is not None:
+                history = await q.scheduler_history(cx, self.run_id)
+                for record in history:
+                    arm = Arm(Mode(record.mode), Tier(record.tier))
+                    if self.cost_tracker is not None:
+                        self.cost_tracker.record(arm, record.cost_usd)
+                    self.scheduler.update(arm, reward=record.reward)
 
     async def _register_result(
         self, *, candidate_id: uuid.UUID, norm_hash: str, source: str, result: CascadeResult
-    ) -> None:
+    ) -> bool:
         """Persist a candidate's grid cell and, if it has one, admit it to the
-        archive. Shared by `seed` and `evaluate` -- the seed candidate is a
-        real archive member, not bootstrap state held outside it.
+        archive -- then, if this candidate came from a scheduled pull, feed
+        the outcome back to the bandit. Shared by `seed` and `evaluate`: the
+        seed is a real archive member, but it never went through `generate`,
+        so it never entered `_arm_of` and the reward step below is a no-op
+        for it. Returns whether the candidate was admitted, which `evaluate`
+        also needs to hand to `VerifyPolicy`.
 
         Lives here rather than in `on_evaluated` because `on_evaluated` is
         synchronous: the Controller calls it inline from its completion
         handler, so it cannot reach the database. `evaluate` is already async
         and already holds both the result and the candidate id.
+
+        Restructured from M2's early-return shape so every path -- including
+        "evaluation failed outright" -- still reaches the reward step below
+        with `admitted=False` rather than skipping it. A candidate that fails
+        is exactly the outcome the bandit most needs to see; an early return
+        here would silently withhold it.
         """
-        if not result.ok:
-            return
-        cell = self.grid.cell_for(result)
-        if cell is None:
-            return
-        metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
-        if metric is None:
-            return
+        admitted = False
+        if result.ok:
+            cell = self.grid.cell_for(result)
+            if cell is not None:
+                metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
+                if metric is not None:
+                    values = self.grid.values_for(result) or {}
+                    async with self.graph.tx() as cx:
+                        await q.set_candidate_features(cx, candidate_id, {"cell": list(cell), "descriptors": values})
 
-        values = self.grid.values_for(result) or {}
-        async with self.graph.tx() as cx:
-            await q.set_candidate_features(cx, candidate_id, {"cell": list(cell), "descriptors": values})
+                    self._archive_considerations += 1
+                    admitted = self.archive.consider(
+                        Elite(
+                            candidate_id=candidate_id,
+                            norm_hash=norm_hash,
+                            source=source,
+                            score=metric.mean,
+                            cell=cell,
+                            generation=self.generations.get(candidate_id, 0),
+                            patch_depth=self.patch_depths.get(candidate_id, 0),
+                        )
+                    )
+                    if admitted:
+                        self._archive_admissions += 1
 
-        self.archive.consider(
-            Elite(
-                candidate_id=candidate_id,
-                norm_hash=norm_hash,
-                source=source,
-                score=metric.mean,
-                cell=cell,
-                generation=self.generations.get(candidate_id, 0),
-                patch_depth=self.patch_depths.get(candidate_id, 0),
-            )
-        )
+        if self.scheduler is not None and candidate_id in self._arm_of:
+            arm = self._arm_of.pop(candidate_id)
+            action_id = self._action_of.pop(candidate_id)
+            cost = self._cost_of.pop(candidate_id)
+            reference = self.cost_tracker.reference() if self.cost_tracker is not None else None
+            reward = reward_for(admitted=admitted, action_cost=cost, reference_cost=reference)
+            self.scheduler.update(arm, reward=reward)
+            async with self.graph.tx() as cx:
+                await q.set_action_reward(cx, action_id, reward)
+
+        return admitted
+
+    def _explore_floor_triggered(self) -> bool:
+        """True when EXPLORE has taken under 25% of spend so far. Read from
+        `cost_tracker` rather than a separate counter: it already accumulates
+        exactly this per-arm cost data for `reward_for`'s normalization, and
+        a spend-based floor needs spend, not action counts.
+        """
+        if self.cost_tracker is None:
+            return False
+        total = self.cost_tracker.total()
+        if total <= 0:
+            return False
+        return self.cost_tracker.total_for_mode(Mode.EXPLORE) / total < decimal.Decimal("0.25")
+
+    def _diversity_floor_triggered(self) -> bool:
+        """True when under 25% of actions so far have been aimed at an
+        under-filled cell, *and* the archive actually has one to aim at --
+        forcing a diversity pick into a fully-occupied archive would have
+        nothing to accomplish.
+        """
+        if not self.archive.underfilled():
+            return False
+        if self._total_actions == 0:
+            return False
+        return self._diversity_actions / self._total_actions < 0.25
 
     # -- controller callbacks ------------------------------------------------
 
     def next_job(self) -> ControllerJob | None:
+        if self.scheduler is not None:
+            if self._explore_floor_triggered():
+                self.explore_floor_triggers += 1
+                arm = self.scheduler.select_for_mode(Mode.EXPLORE)
+                return ControllerJob(payload=ScheduledPick(arm, 1.0, forced=True))
+            arm, propensity = self.scheduler.select(self._rng)
+            return ControllerJob(payload=ScheduledPick(arm, propensity))
         return ControllerJob(payload=next(self._modes))
 
     async def generate(self, controller_job: ControllerJob) -> list[EvalJob]:
-        mode: Mode = controller_job.payload
+        payload = controller_job.payload
+        if isinstance(payload, ScheduledPick):
+            mode, tier, propensity, explore_forced = (
+                payload.arm.mode,
+                payload.arm.tier,
+                payload.propensity,
+                payload.forced,
+            )
+        else:
+            mode, tier, propensity, explore_forced = payload, None, None, False
+
+        self._total_actions += 1
+        diversity_forced = self.scheduler is not None and self._diversity_floor_triggered()
+        if diversity_forced:
+            self.diversity_floor_triggers += 1
+            self._diversity_actions += 1
+        # Overrides self.recipe for this one call only -- CellNeighbours is
+        # already weighted toward sparse regions (frontier.context), which is
+        # the existing M2 machinery the plan says to reuse here rather than
+        # building a second recipe that reads Archive.underfilled() directly.
+        recipe = CellNeighbours() if diversity_forced else self.recipe
 
         # Captured before the await: the archive moves as other candidates
         # land, and the lineage has to name the programs this reply was
         # actually shown, not whichever happen to be in the archive when it
         # returns.
-        selection = self.recipe.select(self.archive, mode=mode, rng=self._rng)
+        selection = recipe.select(self.archive, mode=mode, rng=self._rng)
         if selection is not None:
             parent_source = selection.base.source
             parent_id: uuid.UUID | None = selection.base.candidate_id
@@ -437,10 +662,15 @@ class RunHarness:
             shown = ()
             recipe_name = "seed_fallback"
 
-        job = GenerateJob(parent_ids=shown, parents=parents, mode=mode, feedback=self.last_feedback)
+        job = GenerateJob(parent_ids=shown, parents=parents, mode=mode, feedback=self.last_feedback, tier=tier)
 
         outcome = await self.generator.generate(job)
         seq = next(self._seq)
+        # The arm actually pulled, not the one requested: a CircuitBreaker
+        # can shed the scheduler's chosen tier to a working one, and reward
+        # attribution has to credit what really happened, not the intent --
+        # which is also what ends up in the action.tier column below.
+        arm = Arm(mode, outcome.tier) if self.scheduler is not None else None
 
         async with self.graph.tx() as cx:
             action_id = await q.insert_action(
@@ -454,6 +684,7 @@ class RunHarness:
                 status="running",
                 parent_candidate_id=parent_id,
                 context_recipe=recipe_name,
+                propensity=propensity,
             )
             if not outcome.ok:
                 await q.complete_action(
@@ -462,10 +693,21 @@ class RunHarness:
                     status="failed",
                     error={"type": type(outcome.error).__name__, "message": str(outcome.error)},
                 )
+                if self.scheduler is not None and arm is not None:
+                    # Nothing was billed -- an adapter error before any
+                    # reply -- so there is no cost to feed the tracker, but
+                    # the pull still happened and the bandit needs to know
+                    # it produced nothing.
+                    self.scheduler.update(arm, reward=0.0)
+                    await q.set_action_reward(cx, action_id, 0.0)
                 return []
 
             proposal = outcome.proposal
             assert proposal is not None
+            if self.scheduler is not None and arm is not None and self.cost_tracker is not None:
+                # Real, billed cost -- recorded regardless of what the gate
+                # decides next, since the money is spent either way.
+                self.cost_tracker.record(arm, proposal.cost_usd)
             spent = await q.add_spend(cx, self.run_id, proposal.cost_usd)
             await q.complete_action(
                 cx,
@@ -488,6 +730,8 @@ class RunHarness:
                     "cache_read_input_tokens": proposal.usage.cache_read_input_tokens,
                     "cost_usd": str(proposal.cost_usd),
                     "spent_usd": str(spent),
+                    "explore_floor_forced": explore_forced,
+                    "diversity_floor_forced": diversity_forced,
                 },
             )
 
@@ -507,6 +751,12 @@ class RunHarness:
                     "gate_rejected",
                     {"seq": seq, "reason": verdict.rejection.value, "detail": verdict.detail[:500]},
                 )
+                if self.scheduler is not None and arm is not None:
+                    # No candidate will ever exist for this pull -- reward it
+                    # now rather than leaving it to be resolved later, since
+                    # nothing downstream will ever call _register_result for it.
+                    self.scheduler.update(arm, reward=0.0)
+                    await q.set_action_reward(cx, action_id, 0.0)
             return []
 
         assert verdict.source is not None
@@ -564,9 +814,35 @@ class RunHarness:
                     dst_id=shown_id,
                     payload={"mode": mode.value, "tier": outcome.tier.value},
                 )
+            if mode is Mode.RECOMBINE and selection is not None:
+                # Distinct from `inspired_by`, which every mode writes for
+                # every shown program: `combines` marks specifically which
+                # of them this diff was asked to merge from, queryable
+                # without joining back to the producing action's mode. The
+                # DAG trigger enforces the same generation-strictly-increases
+                # constraint it does for `derived_from`; `next_generation`
+                # above was already computed over every shown id (base and
+                # context alike), so that constraint already holds here too.
+                for elite in selection.context:
+                    await q.add_edge(
+                        cx,
+                        run_id=self.run_id,
+                        kind="combines",
+                        src_type="candidate",
+                        src_id=candidate_id,
+                        dst_type="candidate",
+                        dst_id=elite.candidate_id,
+                    )
 
         self.patch_depths[candidate_id] = storage.patch_depth
         self.generations[candidate_id] = generation
+        if self.scheduler is not None and arm is not None:
+            # This candidate's outcome is not knowable until it evaluates --
+            # possibly many actions later -- so the reward step in
+            # _register_result looks these three back up by candidate_id.
+            self._arm_of[candidate_id] = arm
+            self._action_of[candidate_id] = action_id
+            self._cost_of[candidate_id] = proposal.cost_usd
 
         return [
             EvalJob(
@@ -578,17 +854,49 @@ class RunHarness:
         ]
 
     async def evaluate(self, job: EvalJob) -> CascadeResult:
+        """Runs the scoring-only cascade (`self.cascade`, restricted to
+        non-verification stages whenever `verify_cascade` exists) and
+        returns *that* result -- `on_evaluated` and the Controller's own
+        bookkeeping both read it, and neither should see a result that a
+        held-out failure could sink for a candidate that scored fine.
+
+        Verification, when it runs, happens after and is a side effect
+        recorded only in `verified_count`/`verify_failures` -- not merged
+        into the returned `CascadeResult`, which stays about scoring.
+        """
         result = await self.cascade.evaluate(
             source_bytes=job.source_bytes,
             norm_hash=job.norm_hash,
             seed=job.seed,
             candidate_id=job.candidate_id,
         )
+        admitted = False
         if job.candidate_id is not None:
             source = job.source_bytes.decode("utf-8", errors="replace")
-            await self._register_result(
+            admitted = await self._register_result(
                 candidate_id=job.candidate_id, norm_hash=job.norm_hash, source=source, result=result
             )
+
+        if (
+            self.verify_cascade is not None
+            and job.candidate_id is not None
+            and self.verify_policy.should_verify(admitted=admitted, result=result)
+        ):
+            # Runs inside the same evaluator-pool slot as a second
+            # Cascade.evaluate call -- promoting verify to its own queued
+            # action belongs with claim_ready_actions (already written,
+            # still unused by this in-process controller), which needs more
+            # than one worker to matter (M4/M5).
+            verify_result = await self.verify_cascade.evaluate(
+                source_bytes=job.source_bytes,
+                norm_hash=job.norm_hash,
+                seed=job.seed,
+                candidate_id=job.candidate_id,
+            )
+            self.verified_count += 1
+            if not verify_result.ok:
+                self.verify_failures += 1
+
         return result
 
     def on_evaluated(self, job: EvalJob, result: CascadeResult) -> None:
@@ -689,8 +997,11 @@ async def execute_run(
     install_signal_handlers: bool = True,
     skip_preflight: bool = False,
     resume_run_id: uuid.UUID | None = None,
+    scheduler: DiscountedUCB | None = None,
+    verify_policy: VerifyPolicy | None = None,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
+    scheduler_name = "bandit" if scheduler is not None else "static"
 
     if resume_run_id is not None:
         run_id = resume_run_id
@@ -704,7 +1015,7 @@ async def execute_run(
             run_id = await q.insert_run(
                 cx,
                 task_name=task.name,
-                config=_config_json(config, allowed_tiers, stages, recipe_name),
+                config=_config_json(config, allowed_tiers, stages, recipe_name, scheduler_name),
                 runtime_image=runtime_image(),
                 machine_class=machine_class,
                 harness_version=HARNESS_VERSION,
@@ -728,6 +1039,8 @@ async def execute_run(
         stages=stages,
         recipe=recipe,
         seed=config.seed,
+        scheduler=scheduler,
+        verify_policy=verify_policy,
     )
 
     prefix_tokens: dict[str, int] = {}
@@ -765,6 +1078,19 @@ async def execute_run(
             stage=harness.scoring_stage,
             direction=task.metric_direction(metric),
         )
+        bandit = await q.bandit_health(cx, run_id)
+        strategy_rows = await q.strategy_stats(
+            cx,
+            run_id=run_id,
+            task_name=task.name,
+            metric=metric,
+            stage=harness.scoring_stage,
+            direction=task.metric_direction(metric),
+        )
+
+    exercised_arms = set(scheduler.distribution()) if scheduler is not None else set()
+    covered_arms = {(row.mode, row.tier) for row in strategy_rows}
+    missing_arms = sum(1 for arm in exercised_arms if (arm.mode.value, arm.tier.value) not in covered_arms)
 
     return RunReport(
         run_id=run_id,
@@ -785,17 +1111,36 @@ async def execute_run(
         candidates_missing_cell_or_recipe=health.candidates_missing_cell_or_recipe,
         inspired_by_edges=health.inspired_by_edges,
         recipe_children=sum(s.children for s in recipe_stats),
+        scheduler=scheduler_name,
+        arm_distribution=(
+            {f"{arm.mode.value}/{arm.tier.value}": n for arm, n in scheduler.distribution().items()}
+            if scheduler is not None
+            else {}
+        ),
+        archive_admission_rate=harness.archive_admission_rate,
+        explore_floor_triggers=harness.explore_floor_triggers,
+        diversity_floor_triggers=harness.diversity_floor_triggers,
+        verified_count=harness.verified_count,
+        verify_failures=harness.verify_failures,
+        unresolved_bandit_actions=bandit.unresolved,
+        explore_spend_fraction=bandit.explore_spend_fraction,
+        arms_missing_from_strategy_stats=missing_arms,
     )
 
 
 def _config_json(
-    config: RunConfig, tiers: frozenset[Tier], stages: tuple[str, ...] | None, recipe_name: str
+    config: RunConfig,
+    tiers: frozenset[Tier],
+    stages: tuple[str, ...] | None,
+    recipe_name: str,
+    scheduler_name: str = "static",
 ) -> dict[str, Any]:
     payload = dict(dataclasses.asdict(config).items())
     payload["budget_usd"] = str(config.budget_usd)
     payload["allowed_tiers"] = sorted(t.value for t in tiers)
     payload["stages"] = list(stages) if stages else None
     payload["recipe"] = recipe_name
+    payload["scheduler"] = scheduler_name
     return payload
 
 

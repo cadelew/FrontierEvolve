@@ -247,7 +247,11 @@ class Cascade:
         self.materializer = materializer
         # Stage 3 is frontier-only, so the caller restricts the cascade rather
         # than the cascade deciding policy. Which candidates deserve held-out
-        # verification is a scheduler question, and the scheduler is M3.
+        # verification is a scheduler question -- `RunHarness` under
+        # `--scheduler bandit` answers it via a second Cascade instance
+        # (scoring stages only here, verification stages on the other one)
+        # gated by `frontier.control.sched.VerifyPolicy`; `--scheduler static`
+        # still passes everything through one Cascade exactly as before.
         self.stages = stages
         self.retry_infra = retry_infra
 
