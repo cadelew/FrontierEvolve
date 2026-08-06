@@ -391,3 +391,19 @@ async def test_the_mutating_adapter_produces_applicable_diffs():
     result = apply_response(source, proposal.text)
     assert result.ok, f"{result.failure}: {result.detail}"
     assert result.text != source
+
+
+def test_a_dated_snapshot_prices_as_its_alias():
+    """Requests name an alias; responses come back with the snapshot it
+    resolved to. Without stripping the suffix every real response would price
+    as an unknown model and abort the run."""
+    from frontier.llm.pricing import canonical_model
+
+    assert canonical_model("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
+    assert canonical_model("claude-haiku-4-5") == "claude-haiku-4-5"
+    assert cost_of("claude-haiku-4-5-20251001", Usage(output_tokens=1_000_000)) == decimal.Decimal("5.000000")
+
+
+def test_an_unrecognised_model_still_raises_after_suffix_stripping():
+    with pytest.raises(UnknownModelError):
+        cost_of("claude-imaginary-9-20301231", Usage(output_tokens=10))

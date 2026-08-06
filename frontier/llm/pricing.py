@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import decimal
+import re
 
 PRICE_TABLE_VERSION = "2026-08-05"
 
@@ -75,9 +76,20 @@ class UnknownModelError(KeyError):
     exceed its budget without the governor ever noticing."""
 
 
+# Requests name an alias (`claude-haiku-4-5`) but responses come back with the
+# dated snapshot it resolved to (`claude-haiku-4-5-20251001`). Pricing is per
+# alias, so the suffix is stripped before lookup -- otherwise every real
+# response would price as an unknown model.
+_DATE_SUFFIX = re.compile(r"-\d{8}$")
+
+
+def canonical_model(model: str) -> str:
+    return _DATE_SUFFIX.sub("", model)
+
+
 def cost_of(model: str, usage: Usage) -> decimal.Decimal:
     try:
-        prices = PRICES[model]
+        prices = PRICES[canonical_model(model)]
     except KeyError:
         raise UnknownModelError(
             f"no price for model {model!r}; add it to PRICES rather than letting its cost read as zero"

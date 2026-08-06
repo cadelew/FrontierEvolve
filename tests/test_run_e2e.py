@@ -179,7 +179,7 @@ async def test_m1_criteria_are_reported_with_their_numbers(graph, tmp_path):
     report = await _run(graph, tmp_path)
     criteria = report.m1_criteria()
     assert set(criteria) == {
-        "dedup_hit_rate_above_zero",
+        "duplicate_work_avoided",
         "zero_unhandled_patch_failures",
         "evaluator_idle_below_20pct",
         "evaluator_is_the_saturated_pool",
@@ -187,3 +187,7 @@ async def test_m1_criteria_are_reported_with_their_numbers(graph, tmp_path):
     for _name, (ok, detail) in criteria.items():
         assert isinstance(ok, bool)
         assert detail, "a criterion reported no number behind its verdict"
+
+    # The split is always shown, so a total cannot hide which layer did the work.
+    ok, detail = criteria["duplicate_work_avoided"]
+    assert "at the gate" in detail and "from the memo" in detail
