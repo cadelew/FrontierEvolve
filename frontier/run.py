@@ -27,6 +27,7 @@ from frontier.eval.key import HARNESS_VERSION, runtime_image
 from frontier.eval.local import LocalRunner
 from frontier.graph import queries as q
 from frontier.graph.store import GraphStore
+from frontier.lineage import plan_storage
 from frontier.llm.adapter import Adapter
 from frontier.llm.cache_policy import PrefixCheck, evaluate_checks, minimum_for
 from frontier.llm.prompt import EvalFeedback, Parent, PromptBuilder
@@ -204,9 +205,62 @@ class RunHarness:
         self.best_stage: str | None = None
         self.last_feedback: EvalFeedback | None = None
         self.candidates: dict[str, uuid.UUID] = {}
+        self.patch_depths: dict[uuid.UUID, int] = {}
+        # The seed program has no candidate row, so the first generation is
+        # necessarily a snapshot with no parent.
+        self.best_candidate_id: uuid.UUID | None = None
+        self.best_patch_depth: int = 0
         self._modes = itertools.cycle(_COLD_START_MODES)
         self._seq = itertools.count()
-        self.scoring_stage = (stages or task.stage_names_in_order)[-1]
+        # The deepest stage the search may select on. When the caller
+        # restricts stages, the restriction wins -- but a verification stage
+        # is never the objective even if it is the last one running.
+        selected = [st for st in task.stages if stages is None or st.name in stages]
+        scoring = [st.name for st in selected if not st.verification]
+        if not scoring:
+            raise ValueError(
+                f"task {task.name!r}: the selected stages are all verification-only, "
+                "so there is nothing for the search to optimize against"
+            )
+        self.scoring_stage = scoring[-1]
+
+    async def seed(self) -> None:
+        """Record and score the starting program.
+
+        Two things depend on this. Lineage needs a root -- without a candidate
+        row for the seed, the first generation has nothing to derive from and
+        the ancestry graph never starts. And `best_score` needs a real
+        baseline: starting from None means the first candidate evaluated
+        becomes "best" regardless of whether it is worse than the program it
+        was derived from, which is not a search.
+        """
+        exact_hash, norm_hash = program_hashes(self.seed_source.encode("utf-8"), mode=self.task.normalization)
+        async with self.graph.tx() as cx:
+            candidate_id = await q.insert_candidate(
+                cx,
+                run_id=self.run_id,
+                generation=0,
+                exact_hash=exact_hash,
+                norm_hash=norm_hash,
+                status="seed",
+                source_hash=self.store.put_text(self.seed_source),
+            )
+        self.gate.seen.add(exact_hash, norm_hash)
+        self.candidates[norm_hash] = candidate_id
+        self.patch_depths[candidate_id] = 0
+        self.best_candidate_id = candidate_id
+
+        result = await self.cascade.evaluate(
+            source_bytes=self.seed_source.encode("utf-8"),
+            norm_hash=norm_hash,
+            seed=0,
+            candidate_id=candidate_id,
+        )
+        if result.ok:
+            metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
+            if metric is not None:
+                self.best_score = metric.mean
+                self.best_stage = self.scoring_stage
 
     # -- controller callbacks ------------------------------------------------
 
@@ -215,8 +269,15 @@ class RunHarness:
 
     async def generate(self, controller_job: ControllerJob) -> list[EvalJob]:
         mode: Mode = controller_job.payload
-        parent = Parent(source=self.best_source, score=self.best_score, label="current best program")
-        job = GenerateJob(parent_ids=(), parents=(parent,), mode=mode, feedback=self.last_feedback)
+        # Captured before the await: `best_*` moves as other candidates land,
+        # and the lineage has to name the program this reply was actually
+        # shown, not whichever one happens to be best when it returns.
+        parent_source = self.best_source
+        parent_id = self.best_candidate_id
+        parent_depth = self.best_patch_depth
+        parent = Parent(source=parent_source, score=self.best_score, label="current best program")
+        shown = (parent_id,) if parent_id is not None else ()
+        job = GenerateJob(parent_ids=shown, parents=(parent,), mode=mode, feedback=self.last_feedback)
 
         outcome = await self.generator.generate(job)
         seq = next(self._seq)
@@ -269,7 +330,7 @@ class RunHarness:
             )
 
         verdict = self.gate.check(
-            parent_source=self.best_source,
+            parent_source=parent_source,
             diff_text=proposal.text,
             stop_reason=proposal.stop_reason,
         )
@@ -288,16 +349,58 @@ class RunHarness:
 
         assert verdict.source is not None
         assert verdict.exact_hash is not None and verdict.norm_hash is not None
+
+        storage = plan_storage(
+            store=self.store,
+            source=verdict.source,
+            diff_text=proposal.text,
+            parent_id=parent_id,
+            parent_depth=parent_depth,
+        )
+
         async with self.graph.tx() as cx:
+            generation = await q.next_generation(cx, self.run_id, shown)
             candidate_id = await q.insert_candidate(
                 cx,
                 run_id=self.run_id,
-                generation=0,
+                generation=generation,
                 exact_hash=verdict.exact_hash,
                 norm_hash=verdict.norm_hash,
-                source_hash=self.store.put_text(verdict.source),
+                base_ref=storage.base_ref,
+                patch_depth=storage.patch_depth,
+                source_hash=storage.source_hash,
+                patch_hash=storage.patch_hash,
             )
+            if parent_id is not None:
+                # Lineage. The DAG trigger enforces generation ordering here,
+                # which is what makes a cycle impossible by construction.
+                await q.add_edge(
+                    cx,
+                    run_id=self.run_id,
+                    kind="derived_from",
+                    src_type="candidate",
+                    src_id=candidate_id,
+                    dst_type="candidate",
+                    dst_id=parent_id,
+                )
+            # Which programs were shown in the prompt that produced this. M2's
+            # whole claim -- that context selection is learnable -- rests on
+            # having these from the first run rather than from whenever
+            # someone remembers to start collecting them.
+            for shown_id in outcome.shown_candidate_ids:
+                await q.add_edge(
+                    cx,
+                    run_id=self.run_id,
+                    kind="inspired_by",
+                    src_type="candidate",
+                    src_id=candidate_id,
+                    dst_type="candidate",
+                    dst_id=shown_id,
+                    payload={"mode": mode.value, "tier": outcome.tier.value},
+                )
+
         self.candidates[verdict.norm_hash] = candidate_id
+        self.patch_depths[candidate_id] = storage.patch_depth
 
         return [
             EvalJob(
@@ -328,6 +431,8 @@ class RunHarness:
                 self.best_score = metric.mean
                 self.best_stage = self.scoring_stage
                 self.best_source = source
+                self.best_candidate_id = job.candidate_id
+                self.best_patch_depth = self.patch_depths.get(job.candidate_id, 0) if job.candidate_id else 0
             self.last_feedback = EvalFeedback(stage=self.scoring_stage, score=self.best_score)
             return
 
@@ -411,6 +516,8 @@ async def execute_run(
     prefix_tokens: dict[str, int] = {}
     if not skip_preflight:
         prefix_tokens = await preflight(adapter, harness.builder, allowed_tiers)
+
+    await harness.seed()
 
     controller = Controller(
         config,

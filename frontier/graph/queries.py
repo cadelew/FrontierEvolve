@@ -495,3 +495,57 @@ async def mean_evaluation_seconds(cx: psycopg.AsyncConnection[DictRow], task_nam
         await cx.execute("SELECT avg(duration_s) AS s FROM evaluation WHERE task_name = %s", (task_name,))
     ).fetchone()
     return float(row["s"]) if row and row["s"] is not None else 0.0
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CandidateRow:
+    id: uuid.UUID
+    generation: int
+    base_ref: uuid.UUID | None
+    patch_depth: int
+    source_hash: str | None
+    patch_hash: str | None
+    exact_hash: str
+    norm_hash: str
+
+
+async def get_candidate(cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.UUID) -> CandidateRow | None:
+    row = await (
+        await cx.execute(
+            "SELECT id, generation, base_ref, patch_depth, source_hash, patch_hash, exact_hash, norm_hash"
+            "  FROM candidate WHERE id = %s",
+            (candidate_id,),
+        )
+    ).fetchone()
+    return CandidateRow(**row) if row else None
+
+
+async def candidate_chain(cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.UUID) -> list[CandidateRow]:
+    """The candidate's ancestry back to its nearest snapshot, oldest first.
+
+    Walks `base_ref` rather than the `derived_from` edges: the column is the
+    storage relationship and is guaranteed to terminate at a snapshot, while
+    the edge is the lineage relationship and exists for querying. Conflating
+    them would make materialization depend on the graph being well-formed.
+    """
+    chain: list[CandidateRow] = []
+    current: uuid.UUID | None = candidate_id
+    # patch_depth is bounded at 20 by a CHECK, so this cannot run away -- but
+    # a corrupt base_ref cycle would, and silently.
+    for _ in range(64):
+        if current is None:
+            break
+        row = await get_candidate(cx, current)
+        if row is None:
+            raise LookupError(f"candidate {current} referenced but missing")
+        chain.append(row)
+        if row.source_hash is not None:
+            break
+        current = row.base_ref
+    else:
+        raise RuntimeError(f"candidate {candidate_id} has a base_ref chain longer than any legal patch depth")
+
+    if chain[-1].source_hash is None:
+        raise LookupError(f"candidate {candidate_id} has no snapshot at the root of its chain")
+    chain.reverse()
+    return chain

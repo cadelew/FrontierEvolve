@@ -113,7 +113,10 @@ async def test_an_adapter_that_only_emits_garbage_still_terminates(graph, tmp_pa
         adapter=adapter,
         config=_config(max_candidates=10, budget_usd=decimal.Decimal("0.01")),
     )
-    assert report.admitted == 0
+    # One: the seed program, which is a candidate in its own right and is
+    # registered with the gate so a model re-proposing it is caught as a
+    # duplicate. Nothing the adapter produced was admitted.
+    assert report.admitted == 1
     assert report.generate_failures == 0  # rejected, not crashed
     assert sum(report.gate_rejections.values()) > 0
 

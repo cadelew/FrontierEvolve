@@ -53,7 +53,12 @@ SPEC = TaskSpec(
         StageSpec(name="s2_full", timeout_s=30.0, shard_ids=("n26",)),
         # Stage 3: held-out. Frontier candidates only. Shard names are opaque
         # on purpose -- see holdout.py.
-        StageSpec(name="s3_holdout", timeout_s=30.0, shard_ids=("holdout_a", "holdout_b")),
+        StageSpec(
+            name="s3_holdout",
+            timeout_s=30.0,
+            shard_ids=("holdout_a", "holdout_b"),
+            verification=True,
+        ),
     ),
     deterministic=True,
     evaluator_version="2",

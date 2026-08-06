@@ -63,6 +63,17 @@ class StageSpec:
     shard_ids: tuple[str, ...] = ("default",)
     memory_limit_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB default
     cpu_seconds: float | None = None  # defaults to timeout_s if unset
+    verification: bool = False
+    """Whether this stage verifies rather than scores.
+
+    A held-out stage exists to check that a candidate generalizes past the
+    instance the search optimized against. If its score were fed back as the
+    objective, the search would optimize against it directly and the stage
+    would be verifying nothing -- the held-out data would be held out from
+    the *prompt* and not from the *selection pressure*, which is the half
+    that matters. So a verification stage is run, recorded, and never used to
+    choose a parent or shown as feedback."""
+
     depends_on_shard: bool = True
     depends_on_seed: bool = True
     """Whether this stage's *result* can differ by shard or seed. A stage 0
@@ -156,6 +167,18 @@ class TaskSpec:
     @property
     def stage_names_in_order(self) -> tuple[str, ...]:
         return tuple(s.name for s in self.stages)
+
+    @property
+    def scoring_stage(self) -> str:
+        """The deepest stage whose score the search may optimize against.
+
+        Deliberately not "the last stage": the last stage is usually the
+        held-out one, and selecting on it would make it verify nothing.
+        """
+        scoring = [s.name for s in self.stages if not s.verification]
+        if not scoring:
+            raise ValueError(f"task {self.name!r}: every stage is verification-only, so nothing can be scored")
+        return scoring[-1]
 
 
 # --------------------------------------------------------------------------
