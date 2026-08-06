@@ -1,0 +1,185 @@
+"""The frontier scheduler: a discounted, epsilon-greedy UCB bandit over
+`(mode, tier)` arms.
+
+M1 and M2 hardcoded both halves of this decision -- `_COLD_START_MODES` is a
+fixed round-robin, `StaticRouter` is a fixed table. Neither adapts to what a
+run has actually learned. This is the mechanism the milestone is named after:
+[docs/plan.md:67](docs/plan.md:67) calls a real priority decision over
+heterogeneous actions the strongest claimed difference from a loop-shaped
+system, and [docs/plan.md:68](docs/plan.md:68) is explicit that credit
+assignment has to target the *transformation* (mode, tier), not the program.
+
+Arms are `(mode, tier)` jointly rather than mode alone, because a mode's
+worth cannot be judged without what it costs to run -- picking them
+separately would be optimizing two things that trade off against each other.
+Under a single-tier run this degrades to a clean mode-only bandit, which is
+exactly the milestone's stated validation case
+([docs/plan.md:498](docs/plan.md:498)): *"bandit converges to a non-uniform
+arm distribution on a task with a known-best mode."*
+
+Two pieces, kept apart because they decay on different timescales. `CostTracker`
+accumulates an arm's real dollar cost and never forgets it -- a tier's price
+does not drift with how the search is going. `DiscountedUCB` decays its
+count/reward estimate on every pull, because *which arm is best* does drift:
+explore pays off early, refine pays off late
+([docs/plan.md:386](docs/plan.md:386)), and a vanilla (undiscounted) UCB1
+would average that shift away instead of tracking it.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import decimal
+import itertools
+import math
+import random
+
+from frontier.llm.routing import Mode, Tier
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Arm:
+    mode: Mode
+    tier: Tier
+
+
+def reward_for(*, admitted: bool, action_cost: decimal.Decimal, reference_cost: decimal.Decimal | None) -> float:
+    """Reward is admission scaled by relative cost efficiency.
+
+    The cheapest arm scores 1.0 on an admission; an arm costing 4x the
+    reference must admit 4x as often to look equally good under the
+    bandit's index -- this ratio *is* the economic argument of
+    [docs/plan.md:263](docs/plan.md:263) (output tokens dominate cost, cheap
+    tiers are ~4x cheaper), expressed as a reward rather than asserted in a
+    fixed routing table.
+
+    Zero for anything that was not admitted, or when cost information is
+    unavailable or non-positive (nothing has been spent yet, or a bug
+    upstream): money spent producing nothing should never score positively,
+    and an arm that only ever produces duplicates should look bad.
+    """
+    if not admitted or reference_cost is None:
+        return 0.0
+    if action_cost <= 0 or reference_cost <= 0:
+        return 0.0
+    return float(reference_cost / action_cost)
+
+
+class CostTracker:
+    """Running mean cost per arm, undiscounted.
+
+    Separate from `DiscountedUCB`'s own state on purpose: an arm's real
+    dollar cost is a fact about the world, not a belief about which arm is
+    currently best, so it must not decay the way the bandit's ranking
+    estimate does.
+    """
+
+    def __init__(self) -> None:
+        self._total: dict[Arm, decimal.Decimal] = {}
+        self._n: dict[Arm, int] = {}
+
+    def record(self, arm: Arm, cost: decimal.Decimal) -> None:
+        self._total[arm] = self._total.get(arm, decimal.Decimal(0)) + cost
+        self._n[arm] = self._n.get(arm, 0) + 1
+
+    def mean(self, arm: Arm) -> decimal.Decimal | None:
+        n = self._n.get(arm, 0)
+        if n == 0:
+            return None
+        return self._total[arm] / n
+
+    def reference(self) -> decimal.Decimal | None:
+        """The cheapest observed arm's running mean cost, or `None` before
+        anything has been recorded."""
+        means = [m for arm in self._total for m in (self.mean(arm),) if m is not None]
+        return min(means) if means else None
+
+
+class DiscountedUCB:
+    """Discounted-UCB1 with an epsilon-greedy floor for non-degenerate
+    propensity.
+
+    UCB's own arm choice is a deterministic argmax -- logging it as the
+    selection probability would claim propensity 1.0, which makes off-policy
+    evaluation impossible ([docs/plan.md:394](docs/plan.md:394) asks for
+    propensity logging precisely so this stays possible). Mixing in epsilon
+    gives every arm a known, non-zero probability of being chosen regardless
+    of the index, and `select` reports the true two-branch propensity for
+    whichever arm actually gets returned -- including the case where the
+    epsilon-branch's random draw happens to land on the same arm UCB would
+    have picked anyway.
+    """
+
+    def __init__(
+        self,
+        arms: tuple[Arm, ...],
+        *,
+        gamma: float = 0.97,
+        c: float = 1.0,
+        epsilon: float = 0.1,
+        warmup_rounds: int = 2,
+    ) -> None:
+        if not arms:
+            raise ValueError("at least one arm is required")
+        if not (0.0 < gamma <= 1.0):
+            raise ValueError("gamma must be in (0, 1]")
+        if not (0.0 <= epsilon < 1.0):
+            raise ValueError("epsilon must be in [0, 1)")
+        if warmup_rounds < 0:
+            raise ValueError("warmup_rounds must be >= 0")
+
+        self.arms = arms
+        self.gamma = gamma
+        self.c = c
+        self.epsilon = epsilon
+        self._warmup_pulls_remaining = warmup_rounds * len(arms)
+        self._counts: dict[Arm, float] = dict.fromkeys(arms, 0.0)
+        self._rewards: dict[Arm, float] = dict.fromkeys(arms, 0.0)
+        self._pulls: dict[Arm, int] = dict.fromkeys(arms, 0)
+        self._cold_start = itertools.cycle(arms)
+
+    def select(self, rng: random.Random) -> tuple[Arm, float]:
+        """The next arm to pull, and the probability it was selected under
+        this policy at the moment of selection."""
+        n = len(self.arms)
+
+        if self._warmup_pulls_remaining > 0:
+            # Every arm gets pulled `warmup_rounds` times before the index
+            # means anything at all -- an index computed from zero or one
+            # sample is noise, not a ranking (docs/plan.md:384).
+            self._warmup_pulls_remaining -= 1
+            return next(self._cold_start), 1.0 / n
+
+        greedy = self._argmax_ucb()
+        arm = rng.choice(self.arms) if rng.random() < self.epsilon else greedy
+        propensity = self.epsilon / n + (1.0 - self.epsilon if arm is greedy else 0.0)
+        return arm, propensity
+
+    def update(self, arm: Arm, *, reward: float) -> None:
+        # Decay every arm's estimate before adding this pull -- this is what
+        # lets the index track a moving best arm instead of settling into
+        # the whole run's average, which a vanilla UCB1 would do.
+        for a in self.arms:
+            self._counts[a] *= self.gamma
+            self._rewards[a] *= self.gamma
+        self._counts[arm] += 1.0
+        self._rewards[arm] += reward
+        self._pulls[arm] += 1
+
+    def distribution(self) -> dict[Arm, int]:
+        """Raw (undiscounted) pull counts per arm, for reporting and for the
+        milestone's non-uniformity check."""
+        return dict(self._pulls)
+
+    def _argmax_ucb(self) -> Arm:
+        total = sum(self._counts.values())
+        log_total = math.log(total) if total > 0 else 0.0
+
+        def index(arm: Arm) -> float:
+            n = self._counts[arm]
+            if n <= 0:
+                return math.inf
+            mean = self._rewards[arm] / n
+            return mean + self.c * math.sqrt(log_total / n)
+
+        return max(self.arms, key=index)
