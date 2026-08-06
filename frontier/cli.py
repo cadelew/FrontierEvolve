@@ -139,6 +139,17 @@ def _print_report(report: RunReport, *, assert_m1: bool) -> None:
         print("cacheable prefix:")
         for model, tokens in sorted(report.prefix_tokens.items()):
             print(f"  {model:<20} {tokens} tokens")
+    if report.sampling is not None and report.sampling.samples:
+        st = report.sampling
+        print()
+        print(
+            f"sampling     {st.samples} samples  "
+            f"median {st.median_fresh_input_tokens} fresh + {st.median_cache_read_tokens} cached in, "
+            f"{st.median_output_tokens} out"
+        )
+        print(f"             {st.cached_input_fraction:.1%} of input served from cache")
+        if report.mean_eval_s:
+            print(f"             evaluation averages {report.mean_eval_s * 1000:.0f} ms per stage")
     if report.gate_rejections:
         print()
         print("gate rejections (all typed -- none unhandled):")

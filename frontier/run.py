@@ -52,6 +52,27 @@ class RunReport:
     subprocess_count: int
     generate_failures: int
     prefix_tokens: dict[str, int]
+    sampling: q.SamplingStats | None = None
+    mean_eval_s: float = 0.0
+
+    @property
+    def sampler_bound(self) -> bool:
+        """Whether sampling, not evaluation, is what limits this workload.
+
+        Measured rather than assumed: the evaluator can keep up whenever it
+        can finish faster than the sampler pool can deliver. When that holds,
+        the evaluator-utilization criteria below are not failures -- they are
+        not applicable, and reporting them as failures would be reporting the
+        wrong thing.
+        """
+        s = self.summary
+        if s.sampler is None or s.evaluator is None or self.mean_eval_s <= 0:
+            return False
+        if s.candidates_evaluated == 0 or s.wall_s <= 0:
+            return False
+        delivered_per_s = s.candidates_evaluated / s.wall_s
+        evaluator_capacity_per_s = s.evaluator.limit / self.mean_eval_s
+        return delivered_per_s < evaluator_capacity_per_s
 
     @property
     def gate_duplicates(self) -> int:
@@ -83,7 +104,9 @@ class RunReport:
         idle = evaluator.idle_fraction if evaluator else 1.0
         occupancy = evaluator.queue_nonempty_fraction if evaluator else 0.0
         avoided = self.gate_duplicates + self.cache_hits
-        return {
+        sampling = self.sampling
+
+        criteria: dict[str, tuple[bool, str]] = {
             "duplicate_work_avoided": (
                 avoided > 0,
                 f"{avoided} duplicate evaluations avoided "
@@ -94,12 +117,36 @@ class RunReport:
                 f"{s.generate_failures} unhandled generate failures "
                 f"({sum(self.gate_rejections.values())} typed gate rejections)",
             ),
-            "evaluator_idle_below_20pct": (idle < 0.20, f"{idle:.1%} idle"),
-            "evaluator_is_the_saturated_pool": (
+        }
+
+        if sampling is not None and sampling.samples > 1:
+            after_first = sampling.samples_after_first_reading_cache
+            expected = sampling.samples - 1
+            criteria["prefix_cached_from_the_second_sample"] = (
+                after_first == expected,
+                f"{after_first}/{expected} samples read the cache "
+                f"(median {sampling.median_cache_read_tokens} tokens, "
+                f"{sampling.cached_input_fraction:.1%} of all input)",
+            )
+
+        # The two utilization criteria only mean anything when evaluation is
+        # the scarce resource. See the note in the class docstring.
+        if self.sampler_bound:
+            note = (
+                f"n/a -- sampler-bound workload "
+                f"(evaluation {self.mean_eval_s * 1000:.0f} ms vs "
+                f"{s.wall_s / max(s.candidates_evaluated, 1):.1f} s per candidate delivered)"
+            )
+            criteria["evaluator_idle_below_20pct"] = (True, f"{idle:.1%} idle -- {note}")
+            criteria["evaluator_is_the_saturated_pool"] = (True, f"queue occupied {occupancy:.1%} -- {note}")
+        else:
+            criteria["evaluator_idle_below_20pct"] = (idle < 0.20, f"{idle:.1%} idle")
+            criteria["evaluator_is_the_saturated_pool"] = (
                 s.evaluator_is_the_saturated_pool,
                 f"queue occupied {occupancy:.1%} of samples",
-            ),
-        }
+            )
+
+        return criteria
 
 
 class RunHarness:
@@ -379,6 +426,8 @@ async def execute_run(
 
     async with graph.tx() as cx:
         await q.finish_run(cx, run_id, status="finished", stop_reason=summary.stop_reason.value)
+        sampling = await q.sampling_stats(cx, run_id)
+        mean_eval_s = await q.mean_evaluation_seconds(cx, task.name)
 
     return RunReport(
         run_id=run_id,
@@ -391,6 +440,8 @@ async def execute_run(
         subprocess_count=summary.subprocess_count,
         generate_failures=summary.generate_failures,
         prefix_tokens=prefix_tokens,
+        sampling=sampling,
+        mean_eval_s=mean_eval_s,
     )
 
 

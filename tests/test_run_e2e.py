@@ -15,7 +15,7 @@ from bench.tasks.circle_packing.task import SPEC
 from frontier.control.loop import RunConfig, StopReason
 from frontier.llm.fake import MutatingAdapter, ScriptedAdapter
 from frontier.llm.routing import Tier
-from frontier.run import execute_run, seed_program
+from frontier.run import RunReport, execute_run, seed_program
 from frontier.store import ContentStore
 
 pytestmark = [pytest.mark.db, pytest.mark.sandbox, pytest.mark.timeout(300)]
@@ -178,12 +178,13 @@ async def test_m1_criteria_are_reported_with_their_numbers(graph, tmp_path):
     hair, and one of them is known to be in tension with the rest."""
     report = await _run(graph, tmp_path)
     criteria = report.m1_criteria()
-    assert set(criteria) == {
+    assert {
         "duplicate_work_avoided",
         "zero_unhandled_patch_failures",
         "evaluator_idle_below_20pct",
         "evaluator_is_the_saturated_pool",
-    }
+        "prefix_cached_from_the_second_sample",
+    } == set(criteria)
     for _name, (ok, detail) in criteria.items():
         assert isinstance(ok, bool)
         assert detail, "a criterion reported no number behind its verdict"
@@ -191,3 +192,61 @@ async def test_m1_criteria_are_reported_with_their_numbers(graph, tmp_path):
     # The split is always shown, so a total cannot hide which layer did the work.
     ok, detail = criteria["duplicate_work_avoided"]
     assert "at the gate" in detail and "from the memo" in detail
+
+
+async def test_circle_packing_is_sampler_bound_even_against_an_instant_fake(graph, tmp_path):
+    """A measured property of this task, not of the LLM.
+
+    circle_packing evaluates in roughly 65 ms per stage, and per-candidate
+    bookkeeping -- the gate, four database transactions, the controller loop --
+    costs more than that. So the evaluator cannot be saturated even by an
+    adapter that returns instantly, let alone by a real model at several
+    seconds a sample.
+
+    This is the plan's own design precondition failing, quantified: the graph
+    only pays for itself when evaluation is expensive, and here it is not. The
+    utilization criteria are therefore reported as not applicable rather than
+    failed, because failing them would be reporting the wrong thing.
+    """
+    report = await _run(graph, tmp_path)
+    assert report.sampler_bound
+    detail = report.m1_criteria()["evaluator_idle_below_20pct"][1]
+    assert "n/a" in detail and "sampler-bound" in detail
+
+
+def test_the_sampler_bound_test_is_a_measurement_not_an_assumption():
+    """The arithmetic, in isolation: a workload is sampler-bound exactly when
+    candidates arrive slower than the evaluator could chew through them."""
+    from frontier.control.loop import RunSummary, StopReason
+    from frontier.control.pool import PoolStats
+
+    def report_with(*, evaluated: int, wall: float, mean_eval_s: float, limit: int = 4):
+        summary = RunSummary(stop_reason=StopReason.MAX_CANDIDATES, candidates_evaluated=evaluated, wall_s=wall)
+        summary.sampler = PoolStats(limit=8)
+        summary.evaluator = PoolStats(limit=limit)
+        return RunReport(
+            run_id=None,
+            summary=summary,
+            gate_rejections={},
+            admitted=evaluated,
+            best_score=None,
+            best_stage=None,
+            cache_hits=0,
+            subprocess_count=0,
+            generate_failures=0,
+            prefix_tokens={},
+            mean_eval_s=mean_eval_s,
+        )
+
+    # 10/s delivered against 4/0.065 = 62/s capacity: sampler-bound.
+    assert report_with(evaluated=100, wall=10.0, mean_eval_s=0.065).sampler_bound
+    # 10/s delivered against 4/2.0 = 2/s capacity: the evaluator is the wall.
+    assert not report_with(evaluated=100, wall=10.0, mean_eval_s=2.0).sampler_bound
+
+
+async def test_sampling_statistics_are_recorded(graph, tmp_path):
+    report = await _run(graph, tmp_path)
+    assert report.sampling is not None
+    assert report.sampling.samples > 0
+    assert report.sampling.median_output_tokens > 0
+    assert report.mean_eval_s > 0

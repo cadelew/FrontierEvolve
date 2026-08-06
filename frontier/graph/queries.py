@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import decimal
+import statistics
 import uuid
 from collections.abc import Sequence
 from typing import Any
@@ -444,3 +445,53 @@ async def register_artifact(cx: psycopg.AsyncConnection[DictRow], *, hash: str, 
         "INSERT INTO artifact (hash, kind, size_bytes) VALUES (%s, %s, %s) ON CONFLICT (hash) DO NOTHING",
         (hash, kind, size_bytes),
     )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SamplingStats:
+    """What the generate actions of a run actually cost and cached."""
+
+    samples: int
+    samples_reading_cache: int
+    samples_after_first_reading_cache: int
+    median_cache_read_tokens: int
+    median_fresh_input_tokens: int
+    median_output_tokens: int
+    total_cost_usd: decimal.Decimal
+    cached_input_fraction: float
+
+
+async def sampling_stats(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> SamplingStats:
+    rows = await (
+        await cx.execute(
+            "SELECT usage, cost_usd FROM action "
+            " WHERE run_id = %s AND kind = 'generate' AND status = 'done' AND usage IS NOT NULL"
+            " ORDER BY seq",
+            (run_id,),
+        )
+    ).fetchall()
+    if not rows:
+        return SamplingStats(0, 0, 0, 0, 0, 0, decimal.Decimal(0), 0.0)
+
+    reads = [int(r["usage"].get("cache_read_input_tokens", 0)) for r in rows]
+    fresh = [int(r["usage"].get("input_tokens", 0)) for r in rows]
+    out = [int(r["usage"].get("output_tokens", 0)) for r in rows]
+    total_in = sum(reads) + sum(fresh)
+
+    return SamplingStats(
+        samples=len(rows),
+        samples_reading_cache=sum(1 for x in reads if x > 0),
+        samples_after_first_reading_cache=sum(1 for x in reads[1:] if x > 0),
+        median_cache_read_tokens=int(statistics.median(reads)),
+        median_fresh_input_tokens=int(statistics.median(fresh)),
+        median_output_tokens=int(statistics.median(out)),
+        total_cost_usd=sum((r["cost_usd"] for r in rows), decimal.Decimal(0)),
+        cached_input_fraction=(sum(reads) / total_in) if total_in else 0.0,
+    )
+
+
+async def mean_evaluation_seconds(cx: psycopg.AsyncConnection[DictRow], task_name: str) -> float:
+    row = await (
+        await cx.execute("SELECT avg(duration_s) AS s FROM evaluation WHERE task_name = %s", (task_name,))
+    ).fetchone()
+    return float(row["s"]) if row and row["s"] is not None else 0.0
