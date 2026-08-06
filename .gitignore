@@ -6,3 +6,8 @@ __pycache__/
 build/
 dist/
 .DS_Store
+
+# Secrets. Never committed -- the API key lives here.
+.env
+.env.*
+!.env.example
