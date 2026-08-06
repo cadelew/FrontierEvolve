@@ -120,13 +120,16 @@ async def _run(args: argparse.Namespace) -> int:
     finally:
         await graph.close()
 
-    _print_report(report, assert_m1=args.assert_m1)
+    _print_report(report, assert_m1=args.assert_m1, assert_m2=args.assert_m2)
+    ok = True
     if args.assert_m1:
-        return 0 if all(ok for ok, _ in report.m1_criteria().values()) else 1
-    return 0
+        ok = ok and all(pass_ for pass_, _ in report.m1_criteria().values())
+    if args.assert_m2:
+        ok = ok and all(pass_ for pass_, _ in report.m2_criteria().values())
+    return 0 if ok else 1
 
 
-def _print_report(report: RunReport, *, assert_m1: bool) -> None:
+def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False) -> None:
     s = report.summary
     print()
     print(f"run          {report.run_id}")
@@ -178,6 +181,11 @@ def _print_report(report: RunReport, *, assert_m1: bool) -> None:
         print("M1 criteria:")
         for name, (ok, detail) in report.m1_criteria().items():
             print(f"  [{'PASS' if ok else 'FAIL'}] {name:<36} {detail}")
+    if assert_m2:
+        print()
+        print("M2 criteria:")
+        for name, (ok, detail) in report.m2_criteria().items():
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name:<44} {detail}")
 
 
 async def _report(args: argparse.Namespace) -> int:
@@ -279,6 +287,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-tokens", type=int, default=2048)
     run.add_argument("--effort", default="medium")
     run.add_argument("--assert-m1", action="store_true", help="exit non-zero if a milestone criterion fails")
+    run.add_argument(
+        "--assert-m2",
+        action="store_true",
+        help="exit non-zero unless the archive filled more than one cell, every successfully evaluated candidate "
+        "carries a cell and a recipe, inspired_by exceeds the candidate count, and recipe_attribution has children",
+    )
     run.set_defaults(func=_cmd_run)
 
     report = sub.add_parser("report", help="attribution reports over recorded runs")

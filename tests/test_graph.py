@@ -830,3 +830,106 @@ async def test_recipe_attribution_scoped_to_run_when_given(graph):
 
     assert scoped[0].children == 1
     assert unscoped[0].children == 2, "omitting run_id must aggregate across every run of the task"
+
+
+# -- archive_health (M2, --assert-m2) ----------------------------------------
+
+
+async def _generate_action_for(graph, run_id, *, candidate_id, recipe="cell_neighbours") -> None:
+    async with graph.tx() as cx:
+        action_id = await q.insert_action(
+            cx, run_id=run_id, seq=next(_seq_counter), kind="generate", context_recipe=recipe
+        )
+        await q.link_action_candidate(cx, action_id, candidate_id)
+
+
+async def test_archive_health_ignores_a_candidate_that_failed_evaluation(graph):
+    """A candidate that fails partway through the cascade -- not a gate
+    rejection, which never produces a candidate, but a genuine runtime
+    failure in code that passed the gate -- has no cell by design. Flagging
+    it as missing would treat every ordinary evaluation failure against a
+    real model as a wiring bug, which is exactly the false positive PR8's
+    live run surfaced before this scoping was added."""
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:a", source_hash="sha256:a"
+        )
+        inputs = _key_inputs(norm_hash="ast1:a")
+        eval_id, _ = await q.upsert_evaluation(
+            cx,
+            key=cache_key(inputs),
+            inputs=inputs,
+            run_id=run_id,
+            result=EvalResult(
+                status=EvalStatus.FAILED,
+                stage="s2_full",
+                duration_s=0.1,
+                failure_kind=FailureKind.CONSTRAINT_VIOLATION,
+                failure_signature="broke",
+                machine_class="local-dev",
+                evaluator_version="1",
+            ),
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=candidate_id,
+            dst_type="evaluation",
+            dst_id=eval_id,
+        )
+    await _generate_action_for(graph, run_id, candidate_id=candidate_id)
+
+    async with graph.tx() as cx:
+        health = await q.archive_health(cx, run_id, task_name="circle_packing", stage="s2_full")
+    assert health.candidates_missing_cell_or_recipe == 0
+
+
+async def test_archive_health_flags_a_successfully_evaluated_candidate_with_no_cell(graph):
+    """The real invariant: a candidate that *did* succeed at the scoring
+    stage must have a cell. If it doesn't, that's the wiring bug this check
+    exists to catch."""
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:a", source_hash="sha256:a"
+        )
+        inputs = _key_inputs(norm_hash="ast1:a")
+        eval_id, _ = await q.upsert_evaluation(
+            cx, key=cache_key(inputs), inputs=inputs, run_id=run_id, result=_ok_result()
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=candidate_id,
+            dst_type="evaluation",
+            dst_id=eval_id,
+        )
+        # Deliberately never call set_candidate_features -- features stays {}.
+    await _generate_action_for(graph, run_id, candidate_id=candidate_id)
+
+    async with graph.tx() as cx:
+        health = await q.archive_health(cx, run_id, task_name="circle_packing", stage="s2_full")
+    assert health.candidates_missing_cell_or_recipe == 1
+
+
+async def test_archive_health_counts_inspired_by_edges(graph):
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        a = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:a", source_hash="sha256:a"
+        )
+        b = await q.insert_candidate(
+            cx, run_id=run_id, generation=1, exact_hash="sha256:b", norm_hash="ast1:b", source_hash="sha256:b"
+        )
+        await q.add_edge(
+            cx, run_id=run_id, kind="inspired_by", src_type="candidate", src_id=b, dst_type="candidate", dst_id=a
+        )
+
+    async with graph.tx() as cx:
+        health = await q.archive_health(cx, run_id, task_name="circle_packing", stage="s2_full")
+    assert health.inspired_by_edges == 1

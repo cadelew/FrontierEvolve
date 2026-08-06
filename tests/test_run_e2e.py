@@ -253,3 +253,49 @@ async def test_sampling_statistics_are_recorded(graph, tmp_path):
     assert report.sampling.samples > 0
     assert report.sampling.median_output_tokens > 0
     assert report.mean_eval_s > 0
+
+
+# -- M2 criteria (--assert-m2) ------------------------------------------------
+
+
+async def test_m2_criteria_are_reported_with_their_numbers(graph, tmp_path):
+    """The same shape as `m1_criteria`: every criterion carries the number
+    behind its verdict, not a bare pass/fail. Uses `TopK`, not
+    `CellNeighbours` -- `CellNeighbours` only shows extra context when its
+    filled cells happen to be spatially adjacent, which is a real, seed-
+    dependent property of a run (R1's documented occupancy risk), not
+    something a wiring test should depend on. `TopK(k=3)` shows multiple
+    programs unconditionally once the archive holds 2+ elites, so this
+    isolates "does the multi-parent path actually write the edges" from
+    "did this particular run's archive happen to fill adjacent cells."""
+    from frontier.context import TopK
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=4),
+        config=_config(max_candidates=60),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas2"),
+        allowed_tiers=_CHEAP,
+        cache_namespace="assert-m2",
+        stages=("s0_import",),
+        recipe=TopK(k=3),
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+
+    criteria = report.m2_criteria()
+    assert {
+        "archive_filled_more_than_one_cell",
+        "every_evaluated_candidate_has_a_cell_and_recipe",
+        "inspired_by_exceeds_admitted_candidates",
+        "recipe_attribution_has_children",
+    } == set(criteria)
+    for _name, (ok, detail) in criteria.items():
+        assert isinstance(ok, bool)
+        assert detail, "a criterion reported no number behind its verdict"
+
+    assert report.archive_size > 1, "the archive did not fill enough for this to be a meaningful check"
+    assert all(ok for ok, _ in criteria.values()), criteria

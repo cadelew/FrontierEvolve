@@ -838,3 +838,52 @@ async def recipe_attribution(
         )
         for name in sorted(names)
     ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ArchiveHealth:
+    """The wiring `--assert-m2` checks: every *successfully evaluated*
+    admitted candidate traceable to a cell and the recipe that produced it,
+    and the `inspired_by` edges that make context assembly attributable at
+    all."""
+
+    candidates_missing_cell_or_recipe: int
+    inspired_by_edges: int
+
+
+async def archive_health(
+    cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, *, task_name: str, stage: str
+) -> ArchiveHealth:
+    """`missing` is scoped to candidates with an `ok` evaluation at `stage` --
+    not every admitted candidate.
+
+    A candidate that failed evaluation partway through the cascade (not a
+    gate rejection, which never produces a candidate at all, but a genuine
+    runtime failure in code that passed the gate's syntax/symbol checks) has
+    no cell by design: `Grid.cell_for` needs `stage`'s metrics, and a failed
+    result carries none. `MutatingAdapter`'s diffs are deterministic enough
+    to rarely produce code that runs but crashes, so this distinction is
+    invisible against the fake adapter and only surfaces against a real
+    model -- which is exactly what PR8's live run is for. Not scoping this
+    would flag every ordinary evaluation failure as a wiring bug.
+    """
+    row = await (
+        await cx.execute(
+            """
+            SELECT
+                (SELECT count(*)
+                   FROM action a
+                   JOIN candidate c ON c.id = a.candidate_id
+                   JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+                   JOIN evaluation e ON e.id = ev.dst_id
+                        AND e.task_name = %(task_name)s AND e.stage = %(stage)s AND e.status = 'ok'
+                  WHERE a.run_id = %(run_id)s AND a.kind = 'generate' AND a.candidate_id IS NOT NULL
+                    AND (a.context_recipe IS NULL OR NOT (c.features ? 'cell'))
+                ) AS missing,
+                (SELECT count(*) FROM edge WHERE run_id = %(run_id)s AND kind = 'inspired_by') AS inspired
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage},
+        )
+    ).fetchone()
+    assert row is not None
+    return ArchiveHealth(candidates_missing_cell_or_recipe=row["missing"], inspired_by_edges=row["inspired"])

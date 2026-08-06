@@ -62,6 +62,9 @@ class RunReport:
     archive_size: int = 0
     archive_occupancy: float = 0.0
     recipe: str = ""
+    candidates_missing_cell_or_recipe: int = 0
+    inspired_by_edges: int = 0
+    recipe_children: int = 0
 
     @property
     def sampler_bound(self) -> bool:
@@ -155,6 +158,31 @@ class RunReport:
             )
 
         return criteria
+
+    def m2_criteria(self) -> dict[str, tuple[bool, str]]:
+        """`--assert-m2`'s checks: that the archive-driven mechanism actually
+        ran and is attributable, not merely that it compiled. Cheap enough to
+        compute on every run (see `execute_run`) rather than gating it behind
+        the flag -- the flag only decides whether it is printed and asserted.
+        """
+        return {
+            "archive_filled_more_than_one_cell": (
+                self.archive_size > 1,
+                f"{self.archive_size} cells occupied ({self.archive_occupancy:.1%})",
+            ),
+            "every_evaluated_candidate_has_a_cell_and_recipe": (
+                self.candidates_missing_cell_or_recipe == 0,
+                f"{self.candidates_missing_cell_or_recipe} successfully evaluated candidates missing a cell or recipe",
+            ),
+            "inspired_by_exceeds_admitted_candidates": (
+                self.inspired_by_edges > self.admitted,
+                f"{self.inspired_by_edges} inspired_by edges vs {self.admitted} admitted candidates",
+            ),
+            "recipe_attribution_has_children": (
+                self.recipe_children > 0,
+                f"{self.recipe_children} candidates attributed back to the recipe that produced them",
+            ),
+        }
 
 
 class RunHarness:
@@ -723,10 +751,20 @@ async def execute_run(
     )
     summary = await controller.run()
 
+    metric = task.metrics[0].name
     async with graph.tx() as cx:
         await q.finish_run(cx, run_id, status="finished", stop_reason=summary.stop_reason.value)
         sampling = await q.sampling_stats(cx, run_id)
         mean_eval_s = await q.mean_evaluation_seconds(cx, task.name)
+        health = await q.archive_health(cx, run_id, task_name=task.name, stage=harness.scoring_stage)
+        recipe_stats = await q.recipe_attribution(
+            cx,
+            run_id=run_id,
+            task_name=task.name,
+            metric=metric,
+            stage=harness.scoring_stage,
+            direction=task.metric_direction(metric),
+        )
 
     return RunReport(
         run_id=run_id,
@@ -744,6 +782,9 @@ async def execute_run(
         archive_size=len(harness.archive),
         archive_occupancy=harness.archive.occupancy(),
         recipe=recipe_name,
+        candidates_missing_cell_or_recipe=health.candidates_missing_cell_or_recipe,
+        inspired_by_edges=health.inspired_by_edges,
+        recipe_children=sum(s.children for s in recipe_stats),
     )
 
 
