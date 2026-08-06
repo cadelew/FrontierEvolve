@@ -112,6 +112,11 @@ class TaskSpec:
     stages: tuple[StageSpec, ...]
     deterministic: bool = True
     evaluator_version: str = "1"
+    required_symbols: tuple[str, ...] = ()
+    """Top-level names a candidate must define. Checked by the gate before
+    any subprocess is spawned -- a candidate missing `pack` entirely is a
+    parse-level mistake, and paying a sandbox spawn to discover that is the
+    kind of waste the cascade exists to avoid."""
     normalization: str = "ast"
     """How candidate programs are canonicalized before hashing for dedup.
     "ast" ignores comments, docstrings, and formatting; "exact" hashes the

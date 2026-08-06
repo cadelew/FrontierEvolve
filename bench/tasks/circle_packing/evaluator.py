@@ -1,28 +1,64 @@
 """Circle packing: place n non-overlapping circles inside the unit square,
-maximizing the sum of radii. Same objective AlphaEvolve's paper used for
-its published circle-packing result (n=26, sum ~2.635) — chosen as
-FrontierEvolve's first benchmark task for direct comparability, though M0
-runs it at a much smaller n for a fast smoke test, not as a real search.
+maximizing the sum of radii. Same objective AlphaEvolve's paper used for its
+published circle-packing result (n=26, sum ~2.635), so stage 2's score is
+directly comparable to a published number.
 
 Candidate contract: a module defining
 
     def pack(n: int) -> list[tuple[float, float, float]]
 
-returning exactly n (x, y, r) tuples.
+returning exactly n (x, y, r) tuples. The prompt-facing statement of this
+lives in contract.md -- this file is never shown to a model.
+
+The instance size comes from the shard, not the stage name, so the cascade's
+shape can change without touching the scoring logic.
 """
 
 from __future__ import annotations
 
+import importlib.util
+import pathlib
+
 from frontier.spec import EvalOutcome
 from frontier.types import FailureKind
 
-FULL_N = 10
-PARSE_CHECK_N = 3
 _EPS = 1e-9
+
+# Shard -> instance size. Stage 0 uses the trivial one purely to prove the
+# module imports and `pack` is callable; stage 2 uses the paper's n.
+VISIBLE_N: dict[str, int] = {
+    "tiny": 2,
+    "n10": 10,
+    "n26": 26,
+}
+
+
+def _holdout_n() -> dict[str, int]:
+    """Load the held-out shard sizes from their own module.
+
+    By path rather than by name: the driver loads this evaluator with
+    `spec_from_file_location`, so it has no package context and a plain
+    `import holdout` would not resolve.
+    """
+    path = pathlib.Path(__file__).with_name("holdout.py")
+    spec = importlib.util.spec_from_file_location("_circle_packing_holdout", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load held-out shard parameters from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return dict(module.HOLDOUT_N)
+
+
+def shard_size(shard_id: str) -> int:
+    sizes = {**VISIBLE_N, **_holdout_n()}
+    try:
+        return sizes[shard_id]
+    except KeyError:
+        raise KeyError(f"unknown shard {shard_id!r}; known: {sorted(sizes)}") from None
 
 
 def evaluate(candidate, stage, shard_id, seed):
-    n = PARSE_CHECK_N if stage == "parse_check" else FULL_N
+    n = shard_size(shard_id)
 
     circles = candidate.pack(n)  # may raise; the driver classifies that as CRASH
 
