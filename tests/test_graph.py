@@ -449,3 +449,193 @@ async def test_events_are_appended_with_monotonic_sequence(graph):
         first = await q.append_event(cx, run_id, "run_started", {"task": "circle_packing"})
         second = await q.append_event(cx, run_id, "pool_sample", {"eval_in_flight": 4})
     assert second > first
+
+
+# -- the archive (M2) -------------------------------------------------------
+
+
+async def _candidate_with_evaluation(graph, run_id, *, cell, score, generation=0, patch_depth=0, norm_hash=None):
+    """A candidate whose features carry a cell and which has a real
+    evaluated_by edge to an evaluation scoring `score` for total_radius."""
+
+    norm_hash = norm_hash or f"ast1:{uuid.uuid4().hex}"
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx,
+            run_id=run_id,
+            generation=generation,
+            exact_hash=f"sha256:{uuid.uuid4().hex}",
+            norm_hash=norm_hash,
+            source_hash=f"sha256:{uuid.uuid4().hex}",
+            patch_depth=patch_depth,
+        )
+        await q.set_candidate_features(cx, candidate_id, {"cell": list(cell)})
+        inputs = _key_inputs(norm_hash=norm_hash, shard_id="n26")
+        evaluation_id, _ = await q.upsert_evaluation(
+            cx,
+            key=cache_key(inputs),
+            inputs=inputs,
+            run_id=run_id,
+            result=_ok_result(metrics=(Metric(name="total_radius", mean=score, variance=0.0, n=1),)),
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=candidate_id,
+            dst_type="evaluation",
+            dst_id=evaluation_id,
+        )
+    return candidate_id
+
+
+async def test_set_candidate_features_persists_the_cell(graph):
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:a", source_hash="sha256:a"
+        )
+        await q.set_candidate_features(cx, candidate_id, {"cell": [1, 2], "descriptors": {"radius_cv": 0.1}})
+        row = await (await cx.execute("SELECT features FROM candidate WHERE id = %s", (candidate_id,))).fetchone()
+    assert row["features"] == {"cell": [1, 2], "descriptors": {"radius_cv": 0.1}}
+
+
+async def test_archive_rows_returns_the_best_candidate_per_cell(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _candidate_with_evaluation(graph, run_id, cell=(0, 0), score=1.0)
+    best_in_cell = await _candidate_with_evaluation(graph, run_id, cell=(0, 0), score=2.0)
+    await _candidate_with_evaluation(graph, run_id, cell=(1, 1), score=1.5)
+
+    async with graph.tx() as cx:
+        rows = await q.archive_rows(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+
+    by_cell = {r.cell: r for r in rows}
+    assert set(by_cell) == {(0, 0), (1, 1)}
+    assert by_cell[(0, 0)].candidate_id == best_in_cell
+    assert by_cell[(0, 0)].score == 2.0
+
+
+async def test_archive_rows_honours_minimize_direction(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _candidate_with_evaluation(graph, run_id, cell=(0,), score=5.0)
+    lower = await _candidate_with_evaluation(graph, run_id, cell=(0,), score=1.0)
+
+    async with graph.tx() as cx:
+        rows = await q.archive_rows(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MINIMIZE,
+        )
+
+    assert len(rows) == 1
+    assert rows[0].candidate_id == lower
+    assert rows[0].score == 1.0
+
+
+async def test_archive_rows_ignores_candidates_without_a_cell(graph):
+    """A candidate whose features are still `{}` -- the M1-era default, or
+    any task that declares no descriptors -- is not an archive member."""
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:a", source_hash="sha256:a"
+        )
+        inputs = _key_inputs(norm_hash="ast1:a")
+        evaluation_id, _ = await q.upsert_evaluation(
+            cx, key=cache_key(inputs), inputs=inputs, run_id=run_id, result=_ok_result()
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=candidate_id,
+            dst_type="evaluation",
+            dst_id=evaluation_id,
+        )
+
+    async with graph.tx() as cx:
+        rows = await q.archive_rows(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+    assert rows == []
+
+
+async def test_archive_rows_scoped_to_the_run(graph):
+    """Two runs' candidates must not bleed into each other's archive."""
+    from frontier.types import MetricDirection
+
+    run_a = await _make_run(graph)
+    run_b = await _make_run(graph)
+    await _candidate_with_evaluation(graph, run_a, cell=(0,), score=1.0)
+    await _candidate_with_evaluation(graph, run_b, cell=(0,), score=99.0)
+
+    async with graph.tx() as cx:
+        rows = await q.archive_rows(
+            cx,
+            run_a,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+    assert len(rows) == 1
+    assert rows[0].score == 1.0
+
+
+async def test_inspired_by_returns_what_was_shown(graph):
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        parent = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:a", source_hash="sha256:a"
+        )
+        sibling = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:b", norm_hash="ast1:b", source_hash="sha256:b"
+        )
+        child = await q.insert_candidate(
+            cx, run_id=run_id, generation=1, exact_hash="sha256:c", norm_hash="ast1:c", source_hash="sha256:c"
+        )
+        for shown in (parent, sibling):
+            await q.add_edge(
+                cx,
+                run_id=run_id,
+                kind="inspired_by",
+                src_type="candidate",
+                src_id=child,
+                dst_type="candidate",
+                dst_id=shown,
+            )
+        shown_ids = await q.inspired_by(cx, child)
+    assert set(shown_ids) == {parent, sibling}
+
+
+async def test_inspired_by_is_empty_for_a_candidate_with_no_recorded_context(graph):
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:a", source_hash="sha256:a"
+        )
+        shown_ids = await q.inspired_by(cx, candidate_id)
+    assert shown_ids == []

@@ -22,7 +22,7 @@ from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
 from frontier.eval.key import CacheKeyInputs
-from frontier.types import EvalResult, EvalStatus, Metric
+from frontier.types import EvalResult, EvalStatus, Metric, MetricDirection
 
 # -- runs ------------------------------------------------------------------
 
@@ -549,3 +549,104 @@ async def candidate_chain(cx: psycopg.AsyncConnection[DictRow], candidate_id: uu
         raise LookupError(f"candidate {candidate_id} has no snapshot at the root of its chain")
     chain.reverse()
     return chain
+
+
+# -- the archive (M2) -------------------------------------------------------
+
+
+async def set_candidate_features(
+    cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.UUID, features: dict[str, Any]
+) -> None:
+    """Persist a candidate's grid cell and descriptor values.
+
+    Called from `RunHarness.evaluate`, not `on_evaluated` -- `on_evaluated` is
+    synchronous (the Controller calls it inline from its completion handler),
+    so it cannot reach the database. `evaluate` is already async and already
+    holds both the result and the candidate id.
+    """
+    await cx.execute("UPDATE candidate SET features = %s WHERE id = %s", (Jsonb(features), candidate_id))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ArchiveRow:
+    candidate_id: uuid.UUID
+    norm_hash: str
+    cell: tuple[int, ...]
+    score: float
+    generation: int
+    patch_depth: int
+
+
+async def archive_rows(
+    cx: psycopg.AsyncConnection[DictRow],
+    run_id: uuid.UUID,
+    *,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+) -> list[ArchiveRow]:
+    """One row per occupied cell: the best-scoring candidate in it, for
+    rebuilding an `Archive` on `--resume` without re-deriving it candidate by
+    candidate in Python.
+
+    `DISTINCT ON` picks the winner per cell directly in SQL, which needs the
+    tiebreak direction in the `ORDER BY`. Postgres has no way to parametrize
+    ASC/DESC, so it is interpolated as a literal -- safe here because it comes
+    from a closed two-value branch on `MetricDirection`, never from anything
+    resembling external input.
+
+    Assumes one evaluation per candidate at `stage`, which holds for every
+    task in this codebase today (a scoring stage with more than one shard
+    would need a shard to be chosen here the same way `CascadeResult.metric`
+    chooses one when called without a `shard_id` -- deliberately not solved
+    until a task actually needs it).
+    """
+    order = "DESC" if direction is MetricDirection.MAXIMIZE else "ASC"
+    rows = await (
+        await cx.execute(
+            f"""
+            SELECT DISTINCT ON (c.features ->> 'cell')
+                   c.id AS candidate_id, c.norm_hash, c.features -> 'cell' AS cell,
+                   c.generation, c.patch_depth,
+                   (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+              FROM candidate c
+              JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+              JOIN evaluation e ON e.id = ev.dst_id
+             WHERE c.run_id = %(run_id)s
+               AND e.task_name = %(task_name)s
+               AND e.stage = %(stage)s
+               AND c.features ? 'cell'
+               AND e.metrics ? %(metric)s
+             ORDER BY c.features ->> 'cell', score {order}
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage, "metric": metric},
+        )
+    ).fetchall()
+    return [
+        ArchiveRow(
+            candidate_id=r["candidate_id"],
+            norm_hash=r["norm_hash"],
+            cell=tuple(r["cell"]),
+            score=r["score"],
+            generation=r["generation"],
+            patch_depth=r["patch_depth"],
+        )
+        for r in rows
+    ]
+
+
+async def inspired_by(cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.UUID) -> list[uuid.UUID]:
+    """Which candidates were shown in the prompt that produced `candidate_id`.
+
+    The first edge-*read* in the codebase; `add_edge` was previously the only
+    edge function. Backed by `edge_outgoing_idx (src_id, kind)`, added
+    alongside this query -- 0001 only indexed the incoming direction.
+    """
+    rows = await (
+        await cx.execute(
+            "SELECT dst_id FROM edge WHERE src_id = %s AND kind = 'inspired_by' ORDER BY id",
+            (candidate_id,),
+        )
+    ).fetchall()
+    return [r["dst_id"] for r in rows]
