@@ -13,16 +13,21 @@ against the wiring in this file; it gets no dedicated tests of its own here.
 """
 
 import decimal
+import itertools
 import pathlib
+import uuid
 
 import pytest
 
 from bench.tasks.circle_packing.task import SPEC
+from frontier.archive import Elite
 from frontier.control.loop import RunConfig
 from frontier.control.sched import Arm, DiscountedUCB, build_scheduler
+from frontier.eval.key import HARNESS_VERSION
 from frontier.graph import queries as q
 from frontier.llm.fake import MutatingAdapter
 from frontier.llm.routing import Mode, Tier
+from frontier.normalize import NORMALIZER_VERSION
 from frontier.run import RunHarness, execute_run, seed_program
 from frontier.store import ContentStore
 
@@ -304,3 +309,160 @@ async def test_reward_is_attributed_to_the_arm_actually_used_not_just_requested(
         ).fetchall()
     used_arms = {Arm(Mode(r["mode"]), Tier(r["tier"])) for r in rows}
     assert used_arms <= set(_bandit().arms), "an action recorded an arm outside the bandit's own arm set"
+
+
+# -- the anti-collapse floors (PR5) -------------------------------------------
+
+
+async def _harness(graph, tmp_path, *, scheduler) -> RunHarness:
+    async with graph.tx() as cx:
+        run_id = await q.insert_run(
+            cx,
+            task_name=SPEC.name,
+            config={},
+            runtime_image="local:test",
+            machine_class="fake",
+            harness_version=HARNESS_VERSION,
+            normalizer_version=NORMALIZER_VERSION,
+            cache_namespace="",
+            seed=0,
+            budget_usd=decimal.Decimal("100"),
+        )
+    return RunHarness(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=0),
+        run_id=run_id,
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import",),
+        scheduler=scheduler,
+    )
+
+
+def _fill_every_cell(harness: RunHarness) -> None:
+    """Directly populate every cell of the harness's own grid, so
+    `Archive.underfilled()` genuinely returns empty rather than being
+    stubbed -- exercises the real computation the diversity floor reads."""
+    for cell in itertools.product(*(range(n) for n in harness.grid.shape)):
+        harness.archive.consider(
+            Elite(
+                candidate_id=uuid.uuid4(),
+                norm_hash=f"ast1:{uuid.uuid4().hex}",
+                source="# filler",
+                score=1.0,
+                cell=cell,
+                generation=0,
+                patch_depth=0,
+            )
+        )
+
+
+async def test_explore_floor_triggers_when_explore_is_underspent(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    assert harness.cost_tracker is not None
+    refine_arm = Arm(Mode.REFINE, Tier.CHEAP)
+    harness.cost_tracker.record(refine_arm, decimal.Decimal("1.00"))
+    assert harness._explore_floor_triggered()
+
+    job = harness.next_job()
+    assert job is not None
+    assert job.payload.arm.mode is Mode.EXPLORE
+    assert job.payload.forced is True
+    assert job.payload.propensity == pytest.approx(1.0)
+    assert harness.explore_floor_triggers == 1
+
+
+async def test_explore_floor_does_not_trigger_once_the_quota_is_met(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    assert harness.cost_tracker is not None
+    harness.cost_tracker.record(Arm(Mode.REFINE, Tier.CHEAP), decimal.Decimal("0.75"))
+    harness.cost_tracker.record(Arm(Mode.EXPLORE, Tier.CHEAP), decimal.Decimal("0.25"))
+    assert not harness._explore_floor_triggered()
+
+
+async def test_explore_floor_does_not_trigger_before_any_spend(graph, tmp_path):
+    """0/0 is not "underspent" -- the first pick must go through normally."""
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    assert not harness._explore_floor_triggered()
+
+
+async def test_diversity_floor_triggers_when_ratio_is_low_and_room_remains(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    harness._total_actions = 10
+    harness._diversity_actions = 1  # 10% < 25%
+    assert harness.archive.underfilled(), "sanity: a fresh archive has empty cells"
+    assert harness._diversity_floor_triggered()
+
+
+async def test_diversity_floor_does_not_trigger_when_the_archive_is_full(graph, tmp_path):
+    """No point forcing a diversity pick into an archive with nowhere left
+    to diversify into."""
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    _fill_every_cell(harness)
+    assert harness.archive.underfilled() == []
+    harness._total_actions = 10
+    harness._diversity_actions = 1
+    assert not harness._diversity_floor_triggered()
+
+
+async def test_diversity_floor_does_not_trigger_before_any_actions(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    assert harness.archive.underfilled()
+    assert not harness._diversity_floor_triggered()
+
+
+async def test_a_diversity_forced_pick_uses_cell_neighbours_and_is_logged(graph, tmp_path):
+    from frontier.control.loop import GenerateJob as ControllerJob
+    from frontier.control.sched import ScheduledPick
+
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    await harness.seed()
+    harness._total_actions = 10
+    harness._diversity_actions = 0  # force it
+
+    assert harness.scheduler is not None
+    arm, propensity = harness.scheduler.select(harness._rng)
+    await harness.generate(ControllerJob(payload=ScheduledPick(arm, propensity)))
+
+    assert harness.diversity_floor_triggers == 1
+    async with graph.tx() as cx:
+        row = await (
+            await cx.execute(
+                "SELECT payload FROM event WHERE run_id = %s AND kind = 'generated' ORDER BY seq DESC LIMIT 1",
+                (harness.run_id,),
+            )
+        ).fetchone()
+    assert row is not None
+    assert row["payload"]["diversity_floor_forced"] is True
+
+
+async def test_a_real_bandit_run_pushes_explore_share_above_the_floor(graph, tmp_path):
+    """End-to-end: a run long enough for the floor to matter must not let
+    EXPLORE's spend share collapse toward zero the way an unconstrained
+    reward-per-dollar bandit structurally would (docs/plan.md:387).
+
+    Does not assert `explore_floor_triggers > 0` -- whether the floor
+    actually needs to *intervene* depends on how skewed this particular
+    run's reward noise happened to be, and on a run where EXPLORE holds its
+    own share unaided that count can legitimately be 0. The mechanism
+    itself, and that it fires under conditions that need it, is what
+    `test_explore_floor_triggers_when_explore_is_underspent` proves under
+    controlled state; this test checks the outcome the floor exists to
+    guarantee, not the intervention count.
+    """
+    report = await _run(graph, tmp_path, scheduler=_bandit(), max_candidates=120, cache_namespace="explore-floor-e2e")
+
+    async with graph.tx() as cx:
+        rows = await (
+            await cx.execute(
+                "SELECT mode, cost_usd FROM action WHERE run_id = %s AND kind = 'generate' AND cost_usd > 0",
+                (report.run_id,),
+            )
+        ).fetchall()
+    total = sum(r["cost_usd"] for r in rows)
+    explore = sum(r["cost_usd"] for r in rows if r["mode"] == "explore")
+    assert total > 0
+    assert explore / total >= decimal.Decimal("0.20"), "explore's spend share dropped well below the 25% floor"

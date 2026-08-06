@@ -94,6 +94,15 @@ class CostTracker:
         means = [m for arm in self._total for m in (self.mean(arm),) if m is not None]
         return min(means) if means else None
 
+    def total(self) -> decimal.Decimal:
+        """All spend recorded so far, across every arm."""
+        return sum(self._total.values(), decimal.Decimal(0))
+
+    def total_for_mode(self, mode: Mode) -> decimal.Decimal:
+        """Spend recorded so far on arms of one mode -- the numerator the
+        explore floor checks against `total()`."""
+        return sum((v for arm, v in self._total.items() if arm.mode is mode), decimal.Decimal(0))
+
 
 class DiscountedUCB:
     """Discounted-UCB1 with an epsilon-greedy floor for non-degenerate
@@ -171,7 +180,27 @@ class DiscountedUCB:
         milestone's non-uniformity check."""
         return dict(self._pulls)
 
-    def _argmax_ucb(self) -> Arm:
+    def select_for_mode(self, mode: Mode) -> Arm:
+        """Force a pull toward `mode`, choosing the tier via the same UCB
+        index restricted to that mode's arms -- still an informed choice,
+        just constrained rather than free.
+
+        For the anti-collapse floors (`RunHarness`'s explore-spend and
+        diversity-action reservations, docs/plan.md:387): reward-per-dollar
+        structurally favours cheap micro-refinements forever, so a floor has
+        to be able to override the bandit's own preference outright. The
+        caller reports propensity 1.0 for the result -- correct for the
+        policy that actually ran (bandit *plus* floors), which picks
+        deterministically once a floor has triggered, even though the
+        bandit's own unconstrained preference might have differed.
+        """
+        candidates = tuple(a for a in self.arms if a.mode is mode)
+        if not candidates:
+            raise ValueError(f"no arm for mode {mode!r} in this bandit's arm set")
+        return self._argmax_ucb(candidates)
+
+    def _argmax_ucb(self, candidates: tuple[Arm, ...] | None = None) -> Arm:
+        candidates = candidates if candidates is not None else self.arms
         total = sum(self._counts.values())
         log_total = math.log(total) if total > 0 else 0.0
 
@@ -182,7 +211,7 @@ class DiscountedUCB:
             mean = self._rewards[arm] / n
             return mean + self.c * math.sqrt(log_total / n)
 
-        return max(self.arms, key=index)
+        return max(candidates, key=index)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -198,6 +227,10 @@ class ScheduledPick:
 
     arm: Arm
     propensity: float
+    # True when the explore-spend floor overrode ordinary selection
+    # (RunHarness._explore_floor_triggered), so generate() can record that
+    # this pick was forced rather than the bandit's free choice.
+    forced: bool = False
 
 
 def build_scheduler(name: str, *, allowed_tiers: frozenset[Tier]) -> DiscountedUCB | None:

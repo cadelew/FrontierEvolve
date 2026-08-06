@@ -25,7 +25,7 @@ from typing import Any
 from frontier.agents.gate import Gate, SeenIndex
 from frontier.agents.generator import GenerateJob, Generator
 from frontier.archive import Archive, Elite, build_grid
-from frontier.context import BestOnly, ContextRecipe
+from frontier.context import BestOnly, CellNeighbours, ContextRecipe
 from frontier.control.loop import Controller, EvalJob, RunConfig, RunSummary
 from frontier.control.loop import GenerateJob as ControllerJob
 from frontier.control.sched import Arm, CostTracker, DiscountedUCB, ScheduledPick, reward_for
@@ -74,6 +74,8 @@ class RunReport:
     scheduler: str = "static"
     arm_distribution: dict[str, int] = dataclasses.field(default_factory=dict)
     archive_admission_rate: float | None = None
+    explore_floor_triggers: int = 0
+    diversity_floor_triggers: int = 0
 
     @property
     def sampler_bound(self) -> bool:
@@ -246,6 +248,18 @@ class RunHarness:
         # against how many of those were actually admitted.
         self._archive_considerations = 0
         self._archive_admissions = 0
+        # The anti-collapse floors (docs/plan.md:387): reward-per-dollar
+        # structurally favours cheap micro-refinements forever, so these two
+        # reservations are checked before the bandit and override it.
+        # _total_actions/_diversity_actions track the diversity floor's own
+        # fraction directly (spend doesn't apply to it -- it's a per-action
+        # quota, not a per-dollar one); the explore floor reads its fraction
+        # from cost_tracker instead, since 25% of *spend* is the plan's
+        # literal unit for it.
+        self._total_actions = 0
+        self._diversity_actions = 0
+        self.explore_floor_triggers = 0
+        self.diversity_floor_triggers = 0
 
         contract_path = task.evaluator_path.parent / "contract.md"
         contract = contract_path.read_text() if contract_path.exists() else task.description
@@ -478,10 +492,39 @@ class RunHarness:
             async with self.graph.tx() as cx:
                 await q.set_action_reward(cx, action_id, reward)
 
+    def _explore_floor_triggered(self) -> bool:
+        """True when EXPLORE has taken under 25% of spend so far. Read from
+        `cost_tracker` rather than a separate counter: it already accumulates
+        exactly this per-arm cost data for `reward_for`'s normalization, and
+        a spend-based floor needs spend, not action counts.
+        """
+        if self.cost_tracker is None:
+            return False
+        total = self.cost_tracker.total()
+        if total <= 0:
+            return False
+        return self.cost_tracker.total_for_mode(Mode.EXPLORE) / total < decimal.Decimal("0.25")
+
+    def _diversity_floor_triggered(self) -> bool:
+        """True when under 25% of actions so far have been aimed at an
+        under-filled cell, *and* the archive actually has one to aim at --
+        forcing a diversity pick into a fully-occupied archive would have
+        nothing to accomplish.
+        """
+        if not self.archive.underfilled():
+            return False
+        if self._total_actions == 0:
+            return False
+        return self._diversity_actions / self._total_actions < 0.25
+
     # -- controller callbacks ------------------------------------------------
 
     def next_job(self) -> ControllerJob | None:
         if self.scheduler is not None:
+            if self._explore_floor_triggered():
+                self.explore_floor_triggers += 1
+                arm = self.scheduler.select_for_mode(Mode.EXPLORE)
+                return ControllerJob(payload=ScheduledPick(arm, 1.0, forced=True))
             arm, propensity = self.scheduler.select(self._rng)
             return ControllerJob(payload=ScheduledPick(arm, propensity))
         return ControllerJob(payload=next(self._modes))
@@ -489,15 +532,31 @@ class RunHarness:
     async def generate(self, controller_job: ControllerJob) -> list[EvalJob]:
         payload = controller_job.payload
         if isinstance(payload, ScheduledPick):
-            mode, tier, propensity = payload.arm.mode, payload.arm.tier, payload.propensity
+            mode, tier, propensity, explore_forced = (
+                payload.arm.mode,
+                payload.arm.tier,
+                payload.propensity,
+                payload.forced,
+            )
         else:
-            mode, tier, propensity = payload, None, None
+            mode, tier, propensity, explore_forced = payload, None, None, False
+
+        self._total_actions += 1
+        diversity_forced = self.scheduler is not None and self._diversity_floor_triggered()
+        if diversity_forced:
+            self.diversity_floor_triggers += 1
+            self._diversity_actions += 1
+        # Overrides self.recipe for this one call only -- CellNeighbours is
+        # already weighted toward sparse regions (frontier.context), which is
+        # the existing M2 machinery the plan says to reuse here rather than
+        # building a second recipe that reads Archive.underfilled() directly.
+        recipe = CellNeighbours() if diversity_forced else self.recipe
 
         # Captured before the await: the archive moves as other candidates
         # land, and the lineage has to name the programs this reply was
         # actually shown, not whichever happen to be in the archive when it
         # returns.
-        selection = self.recipe.select(self.archive, mode=mode, rng=self._rng)
+        selection = recipe.select(self.archive, mode=mode, rng=self._rng)
         if selection is not None:
             parent_source = selection.base.source
             parent_id: uuid.UUID | None = selection.base.candidate_id
@@ -586,6 +645,8 @@ class RunHarness:
                     "cache_read_input_tokens": proposal.usage.cache_read_input_tokens,
                     "cost_usd": str(proposal.cost_usd),
                     "spent_usd": str(spent),
+                    "explore_floor_forced": explore_forced,
+                    "diversity_floor_forced": diversity_forced,
                 },
             )
 
@@ -925,6 +986,8 @@ async def execute_run(
             else {}
         ),
         archive_admission_rate=harness.archive_admission_rate,
+        explore_floor_triggers=harness.explore_floor_triggers,
+        diversity_floor_triggers=harness.diversity_floor_triggers,
     )
 
 

@@ -155,6 +155,10 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
         print(f"scheduler    {report.scheduler}, archive admission rate {rate}")
         for arm, n in sorted(report.arm_distribution.items(), key=lambda kv: -kv[1]):
             print(f"  {arm:<24} {n}")
+        if report.explore_floor_triggers or report.diversity_floor_triggers:
+            print(
+                f"  floors forced: explore {report.explore_floor_triggers}, diversity {report.diversity_floor_triggers}"
+            )
     if report.prefix_tokens:
         print()
         print("cacheable prefix:")

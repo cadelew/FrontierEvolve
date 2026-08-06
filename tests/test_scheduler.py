@@ -86,6 +86,31 @@ def test_cost_tracker_does_not_decay():
     assert tracker.mean(A) == decimal.Decimal("0.02")
 
 
+def test_cost_tracker_total_sums_every_arm():
+    tracker = CostTracker()
+    tracker.record(A, decimal.Decimal("0.02"))
+    tracker.record(B, decimal.Decimal("0.10"))
+    tracker.record(A, decimal.Decimal("0.01"))
+    assert tracker.total() == decimal.Decimal("0.13")
+
+
+def test_cost_tracker_total_for_mode_sums_only_that_modes_arms():
+    """A = REFINE/CHEAP, B = EXPLORE/STRONG, C = RECOMBINE/MID -- distinct
+    modes, so total_for_mode isolates exactly one of them."""
+    tracker = CostTracker()
+    tracker.record(A, decimal.Decimal("0.02"))
+    tracker.record(B, decimal.Decimal("0.10"))
+    tracker.record(C, decimal.Decimal("0.05"))
+    assert tracker.total_for_mode(Mode.EXPLORE) == decimal.Decimal("0.10")
+    assert tracker.total_for_mode(Mode.REFINE) == decimal.Decimal("0.02")
+
+
+def test_cost_tracker_total_is_zero_before_anything_recorded():
+    tracker = CostTracker()
+    assert tracker.total() == decimal.Decimal(0)
+    assert tracker.total_for_mode(Mode.EXPLORE) == decimal.Decimal(0)
+
+
 # -- DiscountedUCB: construction ----------------------------------------------
 
 
@@ -181,6 +206,42 @@ def test_every_arm_has_a_nonzero_propensity_even_the_non_greedy_one():
     arm, propensity = bandit.select(_AlwaysExplore())
     assert arm == B
     assert propensity == pytest.approx(0.2 / 2)
+
+
+# -- DiscountedUCB: select_for_mode (the anti-collapse floors) ----------------
+
+
+def test_select_for_mode_returns_an_arm_of_that_mode():
+    bandit = DiscountedUCB((A, B, C), warmup_rounds=0)
+    arm = bandit.select_for_mode(Mode.EXPLORE)
+    assert arm.mode is Mode.EXPLORE
+    assert arm == B  # the only EXPLORE arm in this fixture
+
+
+def test_select_for_mode_prefers_the_better_of_two_arms_sharing_a_mode():
+    x = Arm(Mode.EXPLORE, Tier.CHEAP)
+    y = Arm(Mode.EXPLORE, Tier.STRONG)
+    bandit = DiscountedUCB((x, y, A), warmup_rounds=0)
+    for _ in range(20):
+        bandit.update(x, reward=1.0)
+        bandit.update(y, reward=0.0)
+    assert bandit.select_for_mode(Mode.EXPLORE) == x
+
+
+def test_select_for_mode_raises_for_a_mode_with_no_arm():
+    bandit = DiscountedUCB((A,), warmup_rounds=0)  # REFINE only
+    with pytest.raises(ValueError, match="EXPLORE"):
+        bandit.select_for_mode(Mode.EXPLORE)
+
+
+def test_select_for_mode_does_not_disturb_ordinary_select():
+    """Restricting the candidate set for one call must not corrupt state
+    ordinary `select` reads afterward."""
+    bandit = DiscountedUCB((A, B, C), warmup_rounds=0, epsilon=0.0)
+    bandit.select_for_mode(Mode.EXPLORE)
+    rng = random.Random(0)
+    arm, _ = bandit.select(rng)
+    assert arm in (A, B, C)
 
 
 # -- DiscountedUCB: learning ----------------------------------------------------
