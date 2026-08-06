@@ -46,7 +46,7 @@ def dsn() -> str:
     try:
         with psycopg.connect(target, connect_timeout=2):
             pass
-    except Exception as exc:  # noqa: BLE001 -- any connection failure is a skip
+    except Exception as exc:
         pytest.skip(f"no Postgres at {target} ({type(exc).__name__}); run `docker compose up -d db`")
     apply_migrations(target)
     return target
@@ -63,9 +63,7 @@ async def graph(dsn):
 
     store = await GraphStore.connect(dsn)
     async with store.tx() as cx:
-        await cx.execute(
-            "TRUNCATE run, candidate, action, evaluation, artifact, edge, event RESTART IDENTITY CASCADE"
-        )
+        await cx.execute("TRUNCATE run, candidate, action, evaluation, artifact, edge, event RESTART IDENTITY CASCADE")
     try:
         yield store
     finally:

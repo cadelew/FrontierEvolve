@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import itertools
 import re
 from collections.abc import Sequence
 
@@ -268,7 +269,7 @@ def apply_edits(source: str, edits: Sequence[Edit]) -> PatchResult:
             )
 
     ordered = sorted(spans, key=lambda s: s[0])
-    for (a_start, a_end, a_edit), (b_start, _b_end, b_edit) in zip(ordered, ordered[1:]):
+    for (a_start, a_end, a_edit), (b_start, _b_end, b_edit) in itertools.pairwise(ordered):
         if b_start < a_end:
             return PatchResult(
                 False,

@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 import uuid
+from typing import Any
 
 from frontier.sandbox.seatbelt import write_profile
 from frontier.sandbox.watchdog import MemoryLimitExceeded, kill_process_group, watch_memory
@@ -93,9 +94,7 @@ class LocalRunner:
     ) -> None:
         self.store = store
         self.machine_class = machine_class
-        self.work_root = (
-            pathlib.Path(work_root) if work_root else pathlib.Path(tempfile.gettempdir()) / "frontier-eval"
-        )
+        self.work_root = pathlib.Path(work_root) if work_root else pathlib.Path(tempfile.gettempdir()) / "frontier-eval"
         self.work_root.mkdir(parents=True, exist_ok=True)
         self.keep_scratch = keep_scratch
 
@@ -218,7 +217,8 @@ class LocalRunner:
             profile = write_profile(scratch, dest=scratch / "profile.sb")
             read_fd, write_fd = os.pipe()
             os.set_inheritable(write_fd, True)
-            cmd = profile.command_prefix() + [
+            cmd = [
+                *profile.command_prefix(),
                 sys.executable,
                 "-B",  # don't attempt .pyc cache writes — scratch-only fs anyway
                 "-m",
@@ -326,7 +326,7 @@ class LocalRunner:
 
         try:
             stdout, stderr = await asyncio.wait_for(wait_task, timeout=_REAP_GRACE_S)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # SIGKILL didn't get reaped in time -- e.g. stuck in
             # uninterruptible I/O. Extremely unusual; give up cleanly
             # rather than hang the whole controller on one candidate.
@@ -372,18 +372,18 @@ class LocalRunner:
         stderr_hash: str | None,
         evaluator_version: str,
     ) -> EvalResult:
-        common = dict(
-            stage=stage.name,
-            duration_s=duration_s,
-            exit_code=returncode,
-            timed_out=timed_out,
-            stdout_head=stdout_head,
-            stderr_head=stderr_head,
-            stdout_hash=stdout_hash,
-            stderr_hash=stderr_hash,
-            machine_class=self.machine_class,
-            evaluator_version=evaluator_version,
-        )
+        common: dict[str, Any] = {
+            "stage": stage.name,
+            "duration_s": duration_s,
+            "exit_code": returncode,
+            "timed_out": timed_out,
+            "stdout_head": stdout_head,
+            "stderr_head": stderr_head,
+            "stdout_hash": stdout_hash,
+            "stderr_hash": stderr_hash,
+            "machine_class": self.machine_class,
+            "evaluator_version": evaluator_version,
+        }
 
         # A forced kill (timeout or OOM) always wins over channel content,
         # even if what we read parses cleanly.

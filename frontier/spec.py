@@ -22,7 +22,7 @@ import dataclasses
 import enum
 import pathlib
 
-from frontier.types import FailureKind, INFRA_FAILURE_KINDS, MetricDirection
+from frontier.types import INFRA_FAILURE_KINDS, FailureKind, MetricDirection
 
 
 class EvalMode(enum.Enum):
@@ -86,8 +86,7 @@ class StageSpec:
             raise ValueError(f"stage {self.name!r}: timeout_s must be > 0")
         if self.mode is EvalMode.MEASUREMENT and self.repeats < 3:
             raise ValueError(
-                f"stage {self.name!r}: measurement mode needs repeats >= 3 "
-                "to compute a meaningful variance"
+                f"stage {self.name!r}: measurement mode needs repeats >= 3 to compute a meaningful variance"
             )
         if self.mode is EvalMode.THROUGHPUT and self.repeats != 1:
             raise ValueError(
@@ -95,9 +94,7 @@ class StageSpec:
                 "repeats > 1 (that's what measurement mode is for)"
             )
         if self.max_coefficient_of_variation <= 0:
-            raise ValueError(
-                f"stage {self.name!r}: max_coefficient_of_variation must be > 0"
-            )
+            raise ValueError(f"stage {self.name!r}: max_coefficient_of_variation must be > 0")
 
     @property
     def effective_cpu_seconds(self) -> float:
@@ -137,9 +134,7 @@ class TaskSpec:
         if len(stage_names) != len(set(stage_names)):
             raise ValueError(f"task {self.name!r}: duplicate stage names in {stage_names}")
         if not self.evaluator_path.exists():
-            raise ValueError(
-                f"task {self.name!r}: evaluator_path does not exist: {self.evaluator_path}"
-            )
+            raise ValueError(f"task {self.name!r}: evaluator_path does not exist: {self.evaluator_path}")
 
     def metric_direction(self, name: str) -> MetricDirection:
         for m in self.metrics:
@@ -202,18 +197,17 @@ class EvalOutcome:
             # assigns it when the driver itself fails to run (crashed before
             # producing a result, wrote malformed JSON, etc).
             raise ValueError(
-                "evaluators must not report INFRA_ERROR — that outcome is "
-                "reserved for harness-detected failures"
+                "evaluators must not report INFRA_ERROR — that outcome is reserved for harness-detected failures"
             )
 
     @classmethod
-    def success(cls, **metrics: float) -> "EvalOutcome":
+    def success(cls, **metrics: float) -> EvalOutcome:
         if not metrics:
             raise ValueError("success() requires at least one metric=value")
         return cls(ok=True, metrics=tuple(metrics.items()))
 
     @classmethod
-    def failure(cls, kind: FailureKind, signature: str = "") -> "EvalOutcome":
+    def failure(cls, kind: FailureKind, signature: str = "") -> EvalOutcome:
         return cls(ok=False, failure_kind=kind, failure_signature=signature or None)
 
     def to_json_dict(self) -> dict:
@@ -225,7 +219,7 @@ class EvalOutcome:
         }
 
     @classmethod
-    def from_json_dict(cls, d: dict) -> "EvalOutcome":
+    def from_json_dict(cls, d: dict) -> EvalOutcome:
         return cls(
             ok=d["ok"],
             metrics=tuple((name, value) for name, value in d.get("metrics", [])),

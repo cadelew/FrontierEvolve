@@ -20,7 +20,7 @@ from collections.abc import AsyncIterator
 
 import psycopg
 import psycopg_pool
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
 
 DEFAULT_DSN = "postgresql://frontier:frontier@localhost:5433/frontier"
 
@@ -88,13 +88,14 @@ def pending_migrations(dsn: str | None = None) -> list[str]:
 class GraphStore:
     """An async connection pool over the graph schema."""
 
-    def __init__(self, pool: psycopg_pool.AsyncConnectionPool) -> None:
+    def __init__(self, pool: psycopg_pool.AsyncConnectionPool[psycopg.AsyncConnection[DictRow]]) -> None:
         self._pool = pool
 
     @classmethod
     async def connect(cls, dsn: str | None = None, *, min_size: int = 2, max_size: int = 8) -> GraphStore:
-        pool = psycopg_pool.AsyncConnectionPool(
+        pool: psycopg_pool.AsyncConnectionPool[psycopg.AsyncConnection[DictRow]] = psycopg_pool.AsyncConnectionPool(
             dsn or default_dsn(),
+            connection_class=psycopg.AsyncConnection[DictRow],
             min_size=min_size,
             max_size=max_size,
             kwargs={"row_factory": dict_row},
@@ -104,7 +105,7 @@ class GraphStore:
         return cls(pool)
 
     @contextlib.asynccontextmanager
-    async def tx(self) -> AsyncIterator[psycopg.AsyncConnection]:
+    async def tx(self) -> AsyncIterator[psycopg.AsyncConnection[DictRow]]:
         """One transaction. Commits on clean exit, rolls back on exception.
 
         The unit of work is deliberately a whole candidate -- insert, edges,
@@ -112,9 +113,8 @@ class GraphStore:
         Twenty round-trips per candidate would inflate the very graph-overhead
         number the milestone has to report honestly.
         """
-        async with self._pool.connection() as conn:
-            async with conn.transaction():
-                yield conn
+        async with self._pool.connection() as conn, conn.transaction():
+            yield conn
 
     async def close(self) -> None:
         await self._pool.close()

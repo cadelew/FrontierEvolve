@@ -37,7 +37,6 @@ import dataclasses
 import pathlib
 import tempfile
 
-
 _PROFILE_TEMPLATE = """\
 (version 1)
 (deny default)

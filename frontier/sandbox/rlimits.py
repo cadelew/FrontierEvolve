@@ -16,6 +16,7 @@ process and kills it on overrun.
 
 from __future__ import annotations
 
+import contextlib
 import resource
 
 
@@ -39,9 +40,7 @@ def apply_rlimits(*, cpu_seconds: float) -> None:
 
 
 def _try_setrlimit(which: int, limits: tuple[int, int]) -> None:
-    try:
+    # Failure means the limit is unsupported on this platform, or the value
+    # exceeds a hard ceiling already in place. Not fatal — other layers remain.
+    with contextlib.suppress(ValueError, OSError):
         resource.setrlimit(which, limits)
-    except (ValueError, OSError):
-        # Not supported on this platform, or the requested value exceeds a
-        # hard ceiling already in place. Not fatal — other layers remain.
-        pass

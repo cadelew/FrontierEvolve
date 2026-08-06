@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import psycopg
+from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
 from frontier.eval.key import CacheKeyInputs
@@ -26,7 +27,7 @@ from frontier.types import EvalResult, EvalStatus, Metric
 
 
 async def insert_run(
-    cx: psycopg.AsyncConnection,
+    cx: psycopg.AsyncConnection[DictRow],
     *,
     task_name: str,
     config: dict[str, Any],
@@ -63,14 +64,14 @@ async def insert_run(
     return run_id
 
 
-async def finish_run(cx: psycopg.AsyncConnection, run_id: uuid.UUID, *, status: str, stop_reason: str) -> None:
+async def finish_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, *, status: str, stop_reason: str) -> None:
     await cx.execute(
         "UPDATE run SET status = %s, stop_reason = %s, ended_at = now() WHERE id = %s",
         (status, stop_reason, run_id),
     )
 
 
-async def add_spend(cx: psycopg.AsyncConnection, run_id: uuid.UUID, usd: decimal.Decimal) -> decimal.Decimal:
+async def add_spend(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, usd: decimal.Decimal) -> decimal.Decimal:
     """Accumulate spend and return the new total.
 
     Returning the post-update total from the database rather than tracking it
@@ -89,7 +90,9 @@ async def add_spend(cx: psycopg.AsyncConnection, run_id: uuid.UUID, usd: decimal
 # -- candidates ------------------------------------------------------------
 
 
-async def next_generation(cx: psycopg.AsyncConnection, run_id: uuid.UUID, parent_ids: Sequence[uuid.UUID]) -> int:
+async def next_generation(
+    cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, parent_ids: Sequence[uuid.UUID]
+) -> int:
     """One past the deepest parent. This is what makes the DAG acyclic by
     construction rather than by check."""
     if not parent_ids:
@@ -105,7 +108,7 @@ async def next_generation(cx: psycopg.AsyncConnection, run_id: uuid.UUID, parent
 
 
 async def insert_candidate(
-    cx: psycopg.AsyncConnection,
+    cx: psycopg.AsyncConnection[DictRow],
     *,
     run_id: uuid.UUID,
     generation: int,
@@ -144,7 +147,7 @@ async def insert_candidate(
 
 
 async def find_candidate_by_norm_hash(
-    cx: psycopg.AsyncConnection, run_id: uuid.UUID, norm_hash: str
+    cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, norm_hash: str
 ) -> uuid.UUID | None:
     row = await (
         await cx.execute(
@@ -169,7 +172,7 @@ class ActionRow:
 
 
 async def insert_action(
-    cx: psycopg.AsyncConnection,
+    cx: psycopg.AsyncConnection[DictRow],
     *,
     run_id: uuid.UUID,
     seq: int,
@@ -208,7 +211,7 @@ async def insert_action(
 
 
 async def claim_ready_actions(
-    cx: psycopg.AsyncConnection,
+    cx: psycopg.AsyncConnection[DictRow],
     run_id: uuid.UUID,
     *,
     owner: str,
@@ -247,7 +250,7 @@ async def claim_ready_actions(
 
 
 async def complete_action(
-    cx: psycopg.AsyncConnection,
+    cx: psycopg.AsyncConnection[DictRow],
     action_id: uuid.UUID,
     *,
     status: str = "done",
@@ -282,7 +285,7 @@ async def complete_action(
     )
 
 
-async def reclaim_expired_leases(cx: psycopg.AsyncConnection, run_id: uuid.UUID) -> int:
+async def reclaim_expired_leases(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> int:
     """Return work whose worker died back to the queue.
 
     This is M1's crash-recovery path -- reconciliation, not event replay.
@@ -314,19 +317,17 @@ def metrics_from_json(payload: dict[str, Any]) -> tuple[Metric, ...]:
     )
 
 
-async def lookup_evaluation(cx: psycopg.AsyncConnection, cache_key: str) -> dict[str, Any] | None:
+async def lookup_evaluation(cx: psycopg.AsyncConnection[DictRow], cache_key: str) -> dict[str, Any] | None:
     """Read a memoized evaluation. Does NOT count the hit -- see bump_hit."""
-    return await (
-        await cx.execute("SELECT * FROM evaluation WHERE cache_key = %s", (cache_key,))
-    ).fetchone()
+    return await (await cx.execute("SELECT * FROM evaluation WHERE cache_key = %s", (cache_key,))).fetchone()
 
 
-async def bump_hit(cx: psycopg.AsyncConnection, evaluation_id: uuid.UUID) -> None:
+async def bump_hit(cx: psycopg.AsyncConnection[DictRow], evaluation_id: uuid.UUID) -> None:
     await cx.execute("UPDATE evaluation SET hit_count = hit_count + 1 WHERE id = %s", (evaluation_id,))
 
 
 async def upsert_evaluation(
-    cx: psycopg.AsyncConnection,
+    cx: psycopg.AsyncConnection[DictRow],
     *,
     key: str,
     inputs: CacheKeyInputs,
@@ -403,7 +404,7 @@ async def upsert_evaluation(
 
 
 async def add_edge(
-    cx: psycopg.AsyncConnection,
+    cx: psycopg.AsyncConnection[DictRow],
     *,
     run_id: uuid.UUID,
     kind: str,
@@ -426,7 +427,7 @@ async def add_edge(
 
 
 async def append_event(
-    cx: psycopg.AsyncConnection, run_id: uuid.UUID, kind: str, payload: dict[str, Any] | None = None
+    cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, kind: str, payload: dict[str, Any] | None = None
 ) -> int:
     row = await (
         await cx.execute(
@@ -438,7 +439,7 @@ async def append_event(
     return int(row["seq"])
 
 
-async def register_artifact(cx: psycopg.AsyncConnection, *, hash: str, kind: str, size_bytes: int) -> None:
+async def register_artifact(cx: psycopg.AsyncConnection[DictRow], *, hash: str, kind: str, size_bytes: int) -> None:
     await cx.execute(
         "INSERT INTO artifact (hash, kind, size_bytes) VALUES (%s, %s, %s) ON CONFLICT (hash) DO NOTHING",
         (hash, kind, size_bytes),

@@ -12,10 +12,12 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "mypy>=1.13",
     "pytest>=8.0",
     "pytest-asyncio>=1.4.0",
     "pytest-timeout>=2.3",
-    "threadpoolctl>=3.6.0",
+    "ruff>=0.9",
+    "types-psutil>=6",
 ]
 numpy = [
     "numpy>=1.26",
@@ -38,6 +40,49 @@ markers = [
     "network: hits the Anthropic API but costs ~nothing (count_tokens)",
     "live: hits the Anthropic API and costs real money",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # import sorting
+    "UP",       # pyupgrade
+    "B",        # bugbear
+    "C4",       # comprehensions
+    "SIM",      # simplify
+    "RUF",
+]
+ignore = [
+    "E501",     # line length is the formatter's job, not the linter's
+    "B008",     # function call in default arg — never used here
+    "SIM108",   # ternaries are not always clearer than an if/else
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests deliberately build malformed inputs and assert on broad exceptions.
+"tests/*" = ["B017", "B011"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["frontier", "bench"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unreachable = true
+no_implicit_optional = true
+strict_equality = true
+
+[[tool.mypy.overrides]]
+# Evaluators and candidates are user-supplied code run inside the sandbox;
+# the driver hands them an already-imported module of unknown shape, so
+# annotating against it would be annotating a lie.
+module = ["bench.tasks.*"]
+disallow_untyped_defs = false
 
 [build-system]
 requires = ["hatchling"]

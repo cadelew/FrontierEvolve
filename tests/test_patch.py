@@ -72,7 +72,9 @@ def test_markdown_fenced_blocks_are_accepted():
 
 def test_crlf_source_with_lf_diff():
     crlf = SOURCE.replace("\n", "\r\n")
-    r = apply_response(crlf, block("    circles = []\n    for i in range(n):", "    circles = []\n    for _ in range(n):"))
+    r = apply_response(
+        crlf, block("    circles = []\n    for i in range(n):", "    circles = []\n    for _ in range(n):")
+    )
     assert r.ok, r.detail
     assert r.matched_loosely == 1
     assert "for _ in range(n)" in r.text
@@ -80,7 +82,9 @@ def test_crlf_source_with_lf_diff():
 
 def test_trailing_whitespace_difference_matches_loosely():
     dirty = SOURCE.replace("    circles = []", "    circles = []   ")
-    r = apply_response(dirty, block("    circles = []\n    for i in range(n):", "    circles = []\n    for j in range(n):"))
+    r = apply_response(
+        dirty, block("    circles = []\n    for i in range(n):", "    circles = []\n    for j in range(n):")
+    )
     assert r.ok, r.detail
     assert r.matched_loosely == 1
 

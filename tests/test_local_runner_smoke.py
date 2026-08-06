@@ -201,9 +201,7 @@ async def test_cancelling_an_evaluation_kills_the_sandboxed_process(tmp_path):
     stage = StageSpec(name="s0", timeout_s=60.0)
 
     task = asyncio.create_task(
-        runner.evaluate(
-            candidate_path=candidate, evaluator_path=evaluator, stage=stage, shard_id="default", seed=0
-        )
+        runner.evaluate(candidate_path=candidate, evaluator_path=evaluator, stage=stage, shard_id="default", seed=0)
     )
 
     beats: list[pathlib.Path] = []

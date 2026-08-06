@@ -13,6 +13,7 @@ partial blob visible under its final hash.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -78,10 +79,8 @@ class ContentStore:
                 os.fsync(f.fileno())
             os.replace(tmp_name, path)
         except BaseException:
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp_name)
-            except FileNotFoundError:
-                pass
             raise
 
         return digest
@@ -100,10 +99,8 @@ class ContentStore:
     def delete(self, digest: str) -> None:
         """Best-effort delete; missing blob is not an error (already GC'd,
         or never existed under a hash the caller merely guessed)."""
-        try:
+        with contextlib.suppress(FileNotFoundError):
             self._path_for(digest).unlink()
-        except FileNotFoundError:
-            pass
 
     def put_text(self, text: str) -> str:
         return self.put(text.encode("utf-8"))

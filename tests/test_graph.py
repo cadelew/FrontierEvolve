@@ -20,33 +20,33 @@ pytestmark = [pytest.mark.db, pytest.mark.timeout(60)]
 
 
 def _key_inputs(**overrides) -> CacheKeyInputs:
-    kwargs = dict(
-        cache_namespace="",
-        task_name="circle_packing",
-        normalizer_version="1",
-        norm_hash="ast1:" + "a" * 64,
-        evaluator_version="1",
-        stage="s2_full",
-        stage_spec_hash="ss1:" + "b" * 32,
-        shard_id="n26",
-        seed="0",
-        runtime_image="local:deadbeef",
-        machine_class="local-dev",
-        harness_version=HARNESS_VERSION,
-    )
+    kwargs = {
+        "cache_namespace": "",
+        "task_name": "circle_packing",
+        "normalizer_version": "1",
+        "norm_hash": "ast1:" + "a" * 64,
+        "evaluator_version": "1",
+        "stage": "s2_full",
+        "stage_spec_hash": "ss1:" + "b" * 32,
+        "shard_id": "n26",
+        "seed": "0",
+        "runtime_image": "local:deadbeef",
+        "machine_class": "local-dev",
+        "harness_version": HARNESS_VERSION,
+    }
     kwargs.update(overrides)
     return CacheKeyInputs(**kwargs)
 
 
 def _ok_result(**overrides) -> EvalResult:
-    kwargs = dict(
-        status=EvalStatus.OK,
-        stage="s2_full",
-        duration_s=1.5,
-        metrics=(Metric(name="total_radius", mean=2.6, variance=0.0, n=1),),
-        machine_class="local-dev",
-        evaluator_version="1",
-    )
+    kwargs = {
+        "status": EvalStatus.OK,
+        "stage": "s2_full",
+        "duration_s": 1.5,
+        "metrics": (Metric(name="total_radius", mean=2.6, variance=0.0, n=1),),
+        "machine_class": "local-dev",
+        "evaluator_version": "1",
+    }
     kwargs.update(overrides)
     return EvalResult(**kwargs)
 
@@ -91,7 +91,9 @@ async def test_the_same_normalized_program_cannot_be_admitted_twice(graph):
     """Gate-level dedup is a database constraint, not an application check."""
     run_id = await _make_run(graph)
     async with graph.tx() as cx:
-        await q.insert_candidate(cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:x", source_hash="sha256:a")
+        await q.insert_candidate(
+            cx, run_id=run_id, generation=0, exact_hash="sha256:a", norm_hash="ast1:x", source_hash="sha256:a"
+        )
 
     with pytest.raises(Exception) as excinfo:
         async with graph.tx() as cx:
@@ -173,14 +175,22 @@ async def test_a_child_must_outrank_its_parent(graph):
             cx, run_id=run_id, generation=6, exact_hash="sha256:b", norm_hash="ast1:b", source_hash="sha256:b"
         )
         # Forwards is fine: child 6 derives from parent 5.
-        await q.add_edge(cx, run_id=run_id, kind="derived_from", src_type="candidate", src_id=new,
-                         dst_type="candidate", dst_id=old)
+        await q.add_edge(
+            cx, run_id=run_id, kind="derived_from", src_type="candidate", src_id=new, dst_type="candidate", dst_id=old
+        )
 
     # Backwards is a cycle waiting to happen.
     with pytest.raises(Exception) as excinfo:
         async with graph.tx() as cx:
-            await q.add_edge(cx, run_id=run_id, kind="derived_from", src_type="candidate", src_id=old,
-                             dst_type="candidate", dst_id=new)
+            await q.add_edge(
+                cx,
+                run_id=run_id,
+                kind="derived_from",
+                src_type="candidate",
+                src_id=old,
+                dst_type="candidate",
+                dst_id=new,
+            )
     assert "DAG violation" in str(excinfo.value)
 
 
@@ -195,8 +205,9 @@ async def test_non_lineage_edges_skip_the_generation_check(graph):
         new = await q.insert_candidate(
             cx, run_id=run_id, generation=6, exact_hash="sha256:b", norm_hash="ast1:b", source_hash="sha256:b"
         )
-        await q.add_edge(cx, run_id=run_id, kind="inspired_by", src_type="candidate", src_id=old,
-                         dst_type="candidate", dst_id=new)
+        await q.add_edge(
+            cx, run_id=run_id, kind="inspired_by", src_type="candidate", src_id=old, dst_type="candidate", dst_id=new
+        )
 
 
 async def test_edges_are_idempotent(graph):
@@ -210,8 +221,9 @@ async def test_edges_are_idempotent(graph):
             cx, run_id=run_id, generation=1, exact_hash="sha256:b", norm_hash="ast1:b", source_hash="sha256:b"
         )
         for _ in range(3):
-            await q.add_edge(cx, run_id=run_id, kind="derived_from", src_type="candidate", src_id=b,
-                             dst_type="candidate", dst_id=a)
+            await q.add_edge(
+                cx, run_id=run_id, kind="derived_from", src_type="candidate", src_id=b, dst_type="candidate", dst_id=a
+            )
         row = await (await cx.execute("SELECT count(*) AS n FROM edge WHERE run_id = %s", (run_id,))).fetchone()
         assert row["n"] == 1
 
@@ -220,8 +232,15 @@ async def test_unknown_edge_kinds_are_rejected(graph):
     run_id = await _make_run(graph)
     with pytest.raises(Exception) as excinfo:
         async with graph.tx() as cx:
-            await q.add_edge(cx, run_id=run_id, kind="vibes_like", src_type="candidate", src_id=uuid.uuid4(),
-                             dst_type="candidate", dst_id=uuid.uuid4())
+            await q.add_edge(
+                cx,
+                run_id=run_id,
+                kind="vibes_like",
+                src_type="candidate",
+                src_id=uuid.uuid4(),
+                dst_type="candidate",
+                dst_id=uuid.uuid4(),
+            )
     assert "edge_kind_known" in str(excinfo.value)
 
 
@@ -240,7 +259,9 @@ async def test_upsert_reports_whether_it_inserted(graph):
         assert was_insert
 
     async with graph.tx() as cx:
-        second_id, was_insert = await q.upsert_evaluation(cx, key=key, inputs=inputs, run_id=run_id, result=_ok_result())
+        second_id, was_insert = await q.upsert_evaluation(
+            cx, key=key, inputs=inputs, run_id=run_id, result=_ok_result()
+        )
         assert not was_insert
         assert second_id == first_id
         row = await (await cx.execute("SELECT count(*) AS n FROM evaluation")).fetchone()
@@ -257,8 +278,19 @@ async def test_stored_columns_match_the_key_they_were_computed_from(graph):
         await q.upsert_evaluation(cx, key=cache_key(inputs), inputs=inputs, run_id=run_id, result=_ok_result())
         row = await q.lookup_evaluation(cx, cache_key(inputs))
     assert row is not None
-    for field in ("task_name", "stage", "shard_id", "seed", "norm_hash", "normalizer_version",
-                  "evaluator_version", "stage_spec_hash", "runtime_image", "machine_class", "harness_version"):
+    for field in (
+        "task_name",
+        "stage",
+        "shard_id",
+        "seed",
+        "norm_hash",
+        "normalizer_version",
+        "evaluator_version",
+        "stage_spec_hash",
+        "runtime_image",
+        "machine_class",
+        "harness_version",
+    ):
         assert row[field] == getattr(inputs, field), field
 
 
@@ -275,9 +307,6 @@ async def test_metrics_round_trip_through_jsonb(graph):
 
 async def test_a_failed_evaluation_must_carry_a_failure_kind(graph):
     run_id = await _make_run(graph)
-    inputs = _key_inputs()
-    async with graph.tx() as cx:
-        await cx.execute("SET CONSTRAINTS ALL IMMEDIATE")
     with pytest.raises(Exception) as excinfo:
         async with graph.tx() as cx:
             await cx.execute(
@@ -314,7 +343,9 @@ async def test_hit_count_tracks_memo_reuse(graph):
     run_id = await _make_run(graph)
     inputs = _key_inputs()
     async with graph.tx() as cx:
-        eval_id, _ = await q.upsert_evaluation(cx, key=cache_key(inputs), inputs=inputs, run_id=run_id, result=_ok_result())
+        eval_id, _ = await q.upsert_evaluation(
+            cx, key=cache_key(inputs), inputs=inputs, run_id=run_id, result=_ok_result()
+        )
         await q.bump_hit(cx, eval_id)
         await q.bump_hit(cx, eval_id)
         row = await q.lookup_evaluation(cx, cache_key(inputs))
