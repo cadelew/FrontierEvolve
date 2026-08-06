@@ -183,3 +183,41 @@ class DiscountedUCB:
             return mean + self.c * math.sqrt(log_total / n)
 
         return max(self.arms, key=index)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ScheduledPick:
+    """One `DiscountedUCB.select()` result, carried from `RunHarness.next_job`
+    to `RunHarness.generate` as a `ControllerJob` payload.
+
+    A bare `Arm` would lose the propensity by the time `generate` runs;
+    bundling them is simpler than a second, order-matched channel between
+    the two, and each `next_job` call's result is consumed by exactly one
+    `generate` call.
+    """
+
+    arm: Arm
+    propensity: float
+
+
+def build_scheduler(name: str, *, allowed_tiers: frozenset[Tier]) -> DiscountedUCB | None:
+    """`None` for `"static"` -- the M1/M2 control arm, where `RunHarness`
+    falls back to the cold-start mode rotation and `StaticRouter` exactly as
+    before this milestone. `DiscountedUCB` never picks a tier the run isn't
+    allowed to use: the arm set is every `(mode, tier)` pair within
+    `allowed_tiers`, which is also what makes a single-tier run degrade to a
+    clean mode-only bandit -- the milestone's own stated validation case.
+
+    DEBUG is excluded from the arm set for the same reason it's excluded from
+    `_COLD_START_MODES`: it needs the failure-retry loop, which is M4.
+    """
+    if name == "static":
+        return None
+    if name == "bandit":
+        arms = tuple(
+            Arm(mode, tier)
+            for mode in (Mode.REFINE, Mode.EXPLORE, Mode.RECOMBINE)
+            for tier in sorted(allowed_tiers, key=lambda t: t.value)
+        )
+        return DiscountedUCB(arms)
+    raise KeyError(f"unknown scheduler {name!r}; known: ['static', 'bandit']")

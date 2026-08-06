@@ -3,11 +3,13 @@
 Everything here is plumbing between components that are tested on their own.
 Through M1 the only judgement it made was parent selection, and that judgement
 was the simplest thing that works: best-so-far, with a round-robin over modes
-for cold start. M2 replaces "best-so-far" with an archive and a pluggable
+for cold start. M2 replaced "best-so-far" with an archive and a pluggable
 `ContextRecipe` (`frontier.context`) -- selecting *which* programs a Generator
-sees is now a real decision, delegated rather than hardcoded here. Mode
-selection is still round-robin; a scheduler that ranks heterogeneous actions
-by expected value per dollar is M3.
+sees became a real decision, delegated rather than hardcoded here. M3 replaces
+the round-robin itself: `next_job` asks a `DiscountedUCB` (`frontier.control.sched`)
+which `(mode, tier)` arm to pull, by default falling back to the old rotation
+and `StaticRouter` unchanged -- the bandit is opt-in (`--scheduler bandit`),
+never the only path.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from frontier.archive import Archive, Elite, build_grid
 from frontier.context import BestOnly, ContextRecipe
 from frontier.control.loop import Controller, EvalJob, RunConfig, RunSummary
 from frontier.control.loop import GenerateJob as ControllerJob
+from frontier.control.sched import Arm, CostTracker, DiscountedUCB, ScheduledPick, reward_for
 from frontier.eval.cascade import Cascade, CascadeResult, MemoStore, SourceMaterializer
 from frontier.eval.key import HARNESS_VERSION, runtime_image
 from frontier.eval.local import LocalRunner
@@ -68,6 +71,9 @@ class RunReport:
     candidates_missing_cell_or_recipe: int = 0
     inspired_by_edges: int = 0
     recipe_children: int = 0
+    scheduler: str = "static"
+    arm_distribution: dict[str, int] = dataclasses.field(default_factory=dict)
+    archive_admission_rate: float | None = None
 
     @property
     def sampler_bound(self) -> bool:
@@ -208,6 +214,7 @@ class RunHarness:
         stages: tuple[str, ...] | None = None,
         recipe: ContextRecipe | None = None,
         seed: int = 0,
+        scheduler: DiscountedUCB | None = None,
     ) -> None:
         self.task = task
         self.graph = graph
@@ -218,6 +225,27 @@ class RunHarness:
         # a task or run that never opts into a recipe sees no change.
         self.recipe = recipe if recipe is not None else BestOnly()
         self._rng = random.Random(seed)
+
+        # None (the default, "--scheduler static") reproduces M1/M2 exactly:
+        # next_job cycles _COLD_START_MODES and Generator's own StaticRouter
+        # picks tier from mode alone. A bandit is opt-in and never the only
+        # path -- see build_scheduler.
+        self.scheduler = scheduler
+        self.cost_tracker = CostTracker() if scheduler is not None else None
+        # Bridges generate() (where an arm is picked and its cost is known)
+        # to _register_result() (where, possibly many actions later, the
+        # candidate's evaluation resolves and the reward becomes knowable).
+        # Keyed by candidate_id and popped on use, mirroring patch_depths/
+        # generations below.
+        self._arm_of: dict[uuid.UUID, Arm] = {}
+        self._action_of: dict[uuid.UUID, uuid.UUID] = {}
+        self._cost_of: dict[uuid.UUID, decimal.Decimal] = {}
+        # R2 (the archive's admission rate may be too sparse a reward):
+        # measured, not assumed. Counts every candidate that reached
+        # Archive.consider (self.result.ok, in-grid, metric present)
+        # against how many of those were actually admitted.
+        self._archive_considerations = 0
+        self._archive_admissions = 0
 
         contract_path = task.evaluator_path.parent / "contract.md"
         contract = contract_path.read_text() if contract_path.exists() else task.description
@@ -283,6 +311,17 @@ class RunHarness:
         that is the only stage `Grid` reads descriptor values from."""
         return self.scoring_stage if self.archive.best() is not None else None
 
+    @property
+    def archive_admission_rate(self) -> float | None:
+        """`None` before anything reached `Archive.consider` -- distinct from
+        0.0, which would otherwise be indistinguishable from "considered
+        many, admitted none." The bandit's reward is this rate scaled by
+        cost; if it stays low across a real run, R2 is confirmed and the
+        reward needs a denser signal blended in (M3's own risk note)."""
+        if self._archive_considerations == 0:
+            return None
+        return self._archive_admissions / self._archive_considerations
+
     async def seed(self) -> None:
         """Record and score the starting program.
 
@@ -339,8 +378,14 @@ class RunHarness:
         that machinery belongs to the queue-and-worker model `claim_ready_actions`
         exists for, not the in-process controller this harness drives.
         Called anyway so a worker pool adopting leases later gets crash
-        recovery for free on resume, rather than it being added when M3
-        happens to need it.
+        recovery for free on resume, rather than it being added later.
+
+        A third thing rebuilds when a scheduler is active: its bandit state,
+        replayed in the order the pulls actually happened
+        (`scheduler_history`, ordered by `seq`) so discounting decays exactly
+        as if the process had never restarted. `CostTracker`'s running means
+        are replayed alongside it, since `reward_for`'s normalization depends
+        on them being primed before the run continues.
         """
         direction = self.task.metric_direction(self.task.metrics[0].name)
         async with self.graph.tx() as cx:
@@ -369,51 +414,84 @@ class RunHarness:
                         patch_depth=row.patch_depth,
                     )
                 )
+            if self.scheduler is not None:
+                history = await q.scheduler_history(cx, self.run_id)
+                for record in history:
+                    arm = Arm(Mode(record.mode), Tier(record.tier))
+                    if self.cost_tracker is not None:
+                        self.cost_tracker.record(arm, record.cost_usd)
+                    self.scheduler.update(arm, reward=record.reward)
 
     async def _register_result(
         self, *, candidate_id: uuid.UUID, norm_hash: str, source: str, result: CascadeResult
     ) -> None:
         """Persist a candidate's grid cell and, if it has one, admit it to the
-        archive. Shared by `seed` and `evaluate` -- the seed candidate is a
-        real archive member, not bootstrap state held outside it.
+        archive -- then, if this candidate came from a scheduled pull, feed
+        the outcome back to the bandit. Shared by `seed` and `evaluate`: the
+        seed is a real archive member, but it never went through `generate`,
+        so it never entered `_arm_of` and the reward step below is a no-op
+        for it.
 
         Lives here rather than in `on_evaluated` because `on_evaluated` is
         synchronous: the Controller calls it inline from its completion
         handler, so it cannot reach the database. `evaluate` is already async
         and already holds both the result and the candidate id.
+
+        Restructured from M2's early-return shape so every path -- including
+        "evaluation failed outright" -- still reaches the reward step below
+        with `admitted=False` rather than skipping it. A candidate that fails
+        is exactly the outcome the bandit most needs to see; an early return
+        here would silently withhold it.
         """
-        if not result.ok:
-            return
-        cell = self.grid.cell_for(result)
-        if cell is None:
-            return
-        metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
-        if metric is None:
-            return
+        admitted = False
+        if result.ok:
+            cell = self.grid.cell_for(result)
+            if cell is not None:
+                metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
+                if metric is not None:
+                    values = self.grid.values_for(result) or {}
+                    async with self.graph.tx() as cx:
+                        await q.set_candidate_features(cx, candidate_id, {"cell": list(cell), "descriptors": values})
 
-        values = self.grid.values_for(result) or {}
-        async with self.graph.tx() as cx:
-            await q.set_candidate_features(cx, candidate_id, {"cell": list(cell), "descriptors": values})
+                    self._archive_considerations += 1
+                    admitted = self.archive.consider(
+                        Elite(
+                            candidate_id=candidate_id,
+                            norm_hash=norm_hash,
+                            source=source,
+                            score=metric.mean,
+                            cell=cell,
+                            generation=self.generations.get(candidate_id, 0),
+                            patch_depth=self.patch_depths.get(candidate_id, 0),
+                        )
+                    )
+                    if admitted:
+                        self._archive_admissions += 1
 
-        self.archive.consider(
-            Elite(
-                candidate_id=candidate_id,
-                norm_hash=norm_hash,
-                source=source,
-                score=metric.mean,
-                cell=cell,
-                generation=self.generations.get(candidate_id, 0),
-                patch_depth=self.patch_depths.get(candidate_id, 0),
-            )
-        )
+        if self.scheduler is not None and candidate_id in self._arm_of:
+            arm = self._arm_of.pop(candidate_id)
+            action_id = self._action_of.pop(candidate_id)
+            cost = self._cost_of.pop(candidate_id)
+            reference = self.cost_tracker.reference() if self.cost_tracker is not None else None
+            reward = reward_for(admitted=admitted, action_cost=cost, reference_cost=reference)
+            self.scheduler.update(arm, reward=reward)
+            async with self.graph.tx() as cx:
+                await q.set_action_reward(cx, action_id, reward)
 
     # -- controller callbacks ------------------------------------------------
 
     def next_job(self) -> ControllerJob | None:
+        if self.scheduler is not None:
+            arm, propensity = self.scheduler.select(self._rng)
+            return ControllerJob(payload=ScheduledPick(arm, propensity))
         return ControllerJob(payload=next(self._modes))
 
     async def generate(self, controller_job: ControllerJob) -> list[EvalJob]:
-        mode: Mode = controller_job.payload
+        payload = controller_job.payload
+        if isinstance(payload, ScheduledPick):
+            mode, tier, propensity = payload.arm.mode, payload.arm.tier, payload.propensity
+        else:
+            mode, tier, propensity = payload, None, None
 
         # Captured before the await: the archive moves as other candidates
         # land, and the lineage has to name the programs this reply was
@@ -440,10 +518,15 @@ class RunHarness:
             shown = ()
             recipe_name = "seed_fallback"
 
-        job = GenerateJob(parent_ids=shown, parents=parents, mode=mode, feedback=self.last_feedback)
+        job = GenerateJob(parent_ids=shown, parents=parents, mode=mode, feedback=self.last_feedback, tier=tier)
 
         outcome = await self.generator.generate(job)
         seq = next(self._seq)
+        # The arm actually pulled, not the one requested: a CircuitBreaker
+        # can shed the scheduler's chosen tier to a working one, and reward
+        # attribution has to credit what really happened, not the intent --
+        # which is also what ends up in the action.tier column below.
+        arm = Arm(mode, outcome.tier) if self.scheduler is not None else None
 
         async with self.graph.tx() as cx:
             action_id = await q.insert_action(
@@ -457,6 +540,7 @@ class RunHarness:
                 status="running",
                 parent_candidate_id=parent_id,
                 context_recipe=recipe_name,
+                propensity=propensity,
             )
             if not outcome.ok:
                 await q.complete_action(
@@ -465,10 +549,21 @@ class RunHarness:
                     status="failed",
                     error={"type": type(outcome.error).__name__, "message": str(outcome.error)},
                 )
+                if self.scheduler is not None and arm is not None:
+                    # Nothing was billed -- an adapter error before any
+                    # reply -- so there is no cost to feed the tracker, but
+                    # the pull still happened and the bandit needs to know
+                    # it produced nothing.
+                    self.scheduler.update(arm, reward=0.0)
+                    await q.set_action_reward(cx, action_id, 0.0)
                 return []
 
             proposal = outcome.proposal
             assert proposal is not None
+            if self.scheduler is not None and arm is not None and self.cost_tracker is not None:
+                # Real, billed cost -- recorded regardless of what the gate
+                # decides next, since the money is spent either way.
+                self.cost_tracker.record(arm, proposal.cost_usd)
             spent = await q.add_spend(cx, self.run_id, proposal.cost_usd)
             await q.complete_action(
                 cx,
@@ -510,6 +605,12 @@ class RunHarness:
                     "gate_rejected",
                     {"seq": seq, "reason": verdict.rejection.value, "detail": verdict.detail[:500]},
                 )
+                if self.scheduler is not None and arm is not None:
+                    # No candidate will ever exist for this pull -- reward it
+                    # now rather than leaving it to be resolved later, since
+                    # nothing downstream will ever call _register_result for it.
+                    self.scheduler.update(arm, reward=0.0)
+                    await q.set_action_reward(cx, action_id, 0.0)
             return []
 
         assert verdict.source is not None
@@ -589,6 +690,13 @@ class RunHarness:
 
         self.patch_depths[candidate_id] = storage.patch_depth
         self.generations[candidate_id] = generation
+        if self.scheduler is not None and arm is not None:
+            # This candidate's outcome is not knowable until it evaluates --
+            # possibly many actions later -- so the reward step in
+            # _register_result looks these three back up by candidate_id.
+            self._arm_of[candidate_id] = arm
+            self._action_of[candidate_id] = action_id
+            self._cost_of[candidate_id] = proposal.cost_usd
 
         return [
             EvalJob(
@@ -711,8 +819,10 @@ async def execute_run(
     install_signal_handlers: bool = True,
     skip_preflight: bool = False,
     resume_run_id: uuid.UUID | None = None,
+    scheduler: DiscountedUCB | None = None,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
+    scheduler_name = "bandit" if scheduler is not None else "static"
 
     if resume_run_id is not None:
         run_id = resume_run_id
@@ -726,7 +836,7 @@ async def execute_run(
             run_id = await q.insert_run(
                 cx,
                 task_name=task.name,
-                config=_config_json(config, allowed_tiers, stages, recipe_name),
+                config=_config_json(config, allowed_tiers, stages, recipe_name, scheduler_name),
                 runtime_image=runtime_image(),
                 machine_class=machine_class,
                 harness_version=HARNESS_VERSION,
@@ -750,6 +860,7 @@ async def execute_run(
         stages=stages,
         recipe=recipe,
         seed=config.seed,
+        scheduler=scheduler,
     )
 
     prefix_tokens: dict[str, int] = {}
@@ -807,17 +918,29 @@ async def execute_run(
         candidates_missing_cell_or_recipe=health.candidates_missing_cell_or_recipe,
         inspired_by_edges=health.inspired_by_edges,
         recipe_children=sum(s.children for s in recipe_stats),
+        scheduler=scheduler_name,
+        arm_distribution=(
+            {f"{arm.mode.value}/{arm.tier.value}": n for arm, n in scheduler.distribution().items()}
+            if scheduler is not None
+            else {}
+        ),
+        archive_admission_rate=harness.archive_admission_rate,
     )
 
 
 def _config_json(
-    config: RunConfig, tiers: frozenset[Tier], stages: tuple[str, ...] | None, recipe_name: str
+    config: RunConfig,
+    tiers: frozenset[Tier],
+    stages: tuple[str, ...] | None,
+    recipe_name: str,
+    scheduler_name: str = "static",
 ) -> dict[str, Any]:
     payload = dict(dataclasses.asdict(config).items())
     payload["budget_usd"] = str(config.budget_usd)
     payload["allowed_tiers"] = sorted(t.value for t in tiers)
     payload["stages"] = list(stages) if stages else None
     payload["recipe"] = recipe_name
+    payload["scheduler"] = scheduler_name
     return payload
 
 

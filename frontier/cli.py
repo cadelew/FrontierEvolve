@@ -76,6 +76,7 @@ async def _run(args: argparse.Namespace) -> int:
     from bench.registry import resolve
     from frontier.context import build_recipe
     from frontier.control.loop import RunConfig
+    from frontier.control.sched import build_scheduler
     from frontier.graph.store import GraphStore, default_dsn
     from frontier.run import execute_run, seed_program
     from frontier.store import ContentStore
@@ -84,6 +85,7 @@ async def _run(args: argparse.Namespace) -> int:
     task = load_spec(resolve(args.task))
     tiers = frozenset(_TIER_NAMES[name] for name in args.tiers)
     recipe = build_recipe(args.recipe)
+    scheduler = build_scheduler(args.scheduler, allowed_tiers=tiers)
     resume_run_id = uuid.UUID(args.resume) if args.resume else None
 
     config = RunConfig(
@@ -116,6 +118,7 @@ async def _run(args: argparse.Namespace) -> int:
             recipe=recipe,
             skip_preflight=args.adapter != "anthropic",
             resume_run_id=resume_run_id,
+            scheduler=scheduler,
         )
     finally:
         await graph.close()
@@ -147,6 +150,11 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
         print(
             f"archive      {report.archive_size} cells occupied ({report.archive_occupancy:.1%}), recipe={report.recipe}"
         )
+    if report.scheduler != "static":
+        rate = f"{report.archive_admission_rate:.1%}" if report.archive_admission_rate is not None else "n/a"
+        print(f"scheduler    {report.scheduler}, archive admission rate {rate}")
+        for arm, n in sorted(report.arm_distribution.items(), key=lambda kv: -kv[1]):
+            print(f"  {arm:<24} {n}")
     if report.prefix_tokens:
         print()
         print("cacheable prefix:")
@@ -282,6 +290,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RUN_ID",
         help="continue an existing run instead of starting one. Refuses if --task, the runtime image, "
         "the normalizer, or the harness version differ from what the run was started under.",
+    )
+    run.add_argument(
+        "--scheduler",
+        default="static",
+        choices=["static", "bandit"],
+        help="static (default) is M1/M2's round-robin mode + fixed tier table, unchanged. bandit picks "
+        "(mode, tier) jointly per generate call via a discounted UCB bandit, rewarded by archive "
+        "admission per dollar.",
     )
     run.add_argument("--work-root", default=None)
     run.add_argument("--max-tokens", type=int, default=2048)

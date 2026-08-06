@@ -1056,3 +1056,40 @@ async def strategy_stats(
         )
         for mode, tier, recipe in sorted(keys)
     ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class SchedulerHistoryRow:
+    mode: str
+    tier: str
+    cost_usd: decimal.Decimal
+    reward: float
+
+
+async def scheduler_history(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> list[SchedulerHistoryRow]:
+    """Every completed `generate` action's `(mode, tier, cost, reward)`, in
+    the order they happened -- for replaying a bandit's state on `--resume`,
+    the same way `archive_rows` lets the archive rebuild instead of starting
+    over.
+
+    Only rows with a recorded reward are included. `set_action_reward` is
+    written exactly once a pull's outcome is known; its absence means either
+    the pull never got the chance to observe one (a process crash between
+    generating and evaluating) or the row predates M3. Either way, treating
+    a missing reward as 0 would invent an observation and corrupt the
+    discounted estimate with data that was never actually seen.
+    """
+    rows = await (
+        await cx.execute(
+            """
+            SELECT mode, tier, cost_usd, reward FROM action
+             WHERE run_id = %s AND kind = 'generate' AND mode IS NOT NULL AND tier IS NOT NULL
+               AND reward IS NOT NULL
+             ORDER BY seq
+            """,
+            (run_id,),
+        )
+    ).fetchall()
+    return [
+        SchedulerHistoryRow(mode=r["mode"], tier=r["tier"], cost_usd=r["cost_usd"], reward=r["reward"]) for r in rows
+    ]
