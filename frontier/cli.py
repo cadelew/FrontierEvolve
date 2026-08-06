@@ -123,16 +123,18 @@ async def _run(args: argparse.Namespace) -> int:
     finally:
         await graph.close()
 
-    _print_report(report, assert_m1=args.assert_m1, assert_m2=args.assert_m2)
+    _print_report(report, assert_m1=args.assert_m1, assert_m2=args.assert_m2, assert_m3=args.assert_m3)
     ok = True
     if args.assert_m1:
         ok = ok and all(pass_ for pass_, _ in report.m1_criteria().values())
     if args.assert_m2:
         ok = ok and all(pass_ for pass_, _ in report.m2_criteria().values())
+    if args.assert_m3:
+        ok = ok and all(pass_ for pass_, _ in report.m3_criteria().values())
     return 0 if ok else 1
 
 
-def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False) -> None:
+def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False, assert_m3: bool = False) -> None:
     s = report.summary
     print()
     print(f"run          {report.run_id}")
@@ -200,11 +202,16 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
         print("M2 criteria:")
         for name, (ok, detail) in report.m2_criteria().items():
             print(f"  [{'PASS' if ok else 'FAIL'}] {name:<44} {detail}")
+    if assert_m3:
+        print()
+        print("M3 criteria:")
+        for name, (ok, detail) in report.m3_criteria().items():
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name:<44} {detail}")
 
 
 async def _report(args: argparse.Namespace) -> int:
-    if not args.recipes:
-        raise SystemExit("frontier report needs a report type, e.g. --recipes")
+    if not args.recipes and not args.strategies:
+        raise SystemExit("frontier report needs a report type, e.g. --recipes or --strategies")
 
     from bench.registry import resolve
     from frontier.graph import queries as q
@@ -218,18 +225,33 @@ async def _report(args: argparse.Namespace) -> int:
     graph = await GraphStore.connect(args.dsn or default_dsn())
     try:
         async with graph.tx() as cx:
-            stats = await q.recipe_attribution(
-                cx,
-                run_id=run_id,
-                task_name=task.name,
-                metric=metric,
-                stage=task.scoring_stage,
-                direction=task.metric_direction(metric),
-            )
+            if args.recipes:
+                recipe_stats = await q.recipe_attribution(
+                    cx,
+                    run_id=run_id,
+                    task_name=task.name,
+                    metric=metric,
+                    stage=task.scoring_stage,
+                    direction=task.metric_direction(metric),
+                )
+            if args.strategies:
+                strategy_rows = await q.strategy_stats(
+                    cx,
+                    run_id=run_id,
+                    task_name=task.name,
+                    metric=metric,
+                    stage=task.scoring_stage,
+                    direction=task.metric_direction(metric),
+                )
     finally:
         await graph.close()
 
-    _print_recipe_stats(stats)
+    if args.recipes:
+        _print_recipe_stats(recipe_stats)
+    if args.strategies:
+        if args.recipes:
+            print()
+        _print_strategy_stats(strategy_rows)
     return 0
 
 
@@ -244,6 +266,21 @@ def _print_recipe_stats(stats: list[Any]) -> None:
         print(
             f"{s.recipe:<18}{s.children:>9}{s.improved:>9}{s.improvement_rate:>7.1%}"
             f"{s.mean_delta:>12.4f}{float(s.cost_usd):>10.4f}{s.duplicates:>6}{s.improvement_per_dollar:>9.2f}"
+        )
+
+
+def _print_strategy_stats(stats: list[Any]) -> None:
+    if not stats:
+        print("no strategy-attributed actions recorded for this task yet")
+        return
+    print(
+        f"{'mode':<10}{'tier':<8}{'recipe':<18}{'children':>9}{'improved':>9}{'mean_reward':>12}{'cost_usd':>10}{'dup':>6}"
+    )
+    for s in sorted(stats, key=lambda s: -(s.mean_reward or 0.0)):
+        reward = f"{s.mean_reward:.4f}" if s.mean_reward is not None else "n/a"
+        print(
+            f"{s.mode:<10}{s.tier:<8}{s.recipe:<18}{s.children:>9}{s.improved:>9}{reward:>12}"
+            f"{float(s.cost_usd):>10.4f}{s.duplicates:>6}"
         )
 
 
@@ -315,6 +352,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="exit non-zero unless the archive filled more than one cell, every successfully evaluated candidate "
         "carries a cell and a recipe, inspired_by exceeds the candidate count, and recipe_attribution has children",
     )
+    run.add_argument(
+        "--assert-m3",
+        action="store_true",
+        help="exit non-zero unless the arm distribution is non-uniform, every bandit pull resolved to a reward, "
+        "the explore floor's real spend share held, and strategy_stats covers every exercised arm",
+    )
     run.set_defaults(func=_cmd_run)
 
     report = sub.add_parser("report", help="attribution reports over recorded runs")
@@ -324,6 +367,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report.add_argument(
         "--recipes", action="store_true", help="recipe_attribution stats -- which context recipe wins, at what cost"
+    )
+    report.add_argument(
+        "--strategies",
+        action="store_true",
+        help="strategy_stats -- recipe_attribution generalized to (mode, tier, recipe), the scheduler's own "
+        "credit-assignment table",
     )
     report.set_defaults(func=_cmd_report)
 

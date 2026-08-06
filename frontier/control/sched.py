@@ -119,6 +119,20 @@ class DiscountedUCB:
     whichever arm actually gets returned -- including the case where the
     epsilon-branch's random draw happens to land on the same arm UCB would
     have picked anyway.
+
+    `c=0.2`, not UCB1's textbook `c=1.0` -- measured, not assumed, during
+    PR7's convergence testing. `reward_for`'s reward is 0 on every pull that
+    isn't admitted, so an arm's discounted mean tracks its admission rate,
+    which R2 already found runs a few percent on real tasks
+    (docs/plan.md's R2, and PR4's measured 3-4%). At `c=1.0`, the exploration
+    bonus `c*sqrt(log(N)/n)` (order ~0.1-0.2 at the pull counts a real run
+    reaches) dwarfs mean-reward gaps that size, and the index stops
+    discriminating -- confirmed directly against ModeBiasedAdapter: `c=1.0`
+    picked the actual best mode in roughly half of repeated trials (barely
+    better than chance among three arms), `c=0.2` in the large majority.
+    Tasks with denser rewards than this one lose little by it -- a smaller
+    exploration bonus mainly means committing to a clear winner slightly
+    sooner.
     """
 
     def __init__(
@@ -126,7 +140,7 @@ class DiscountedUCB:
         arms: tuple[Arm, ...],
         *,
         gamma: float = 0.97,
-        c: float = 1.0,
+        c: float = 0.2,
         epsilon: float = 0.1,
         warmup_rounds: int = 2,
     ) -> None:

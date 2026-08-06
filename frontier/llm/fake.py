@@ -240,3 +240,67 @@ class MutatingAdapter:
 
     async def count_prefix_tokens(self, parts: PromptParts, tier: Tier) -> int:
         return self.prefix_tokens
+
+
+class ModeBiasedAdapter:
+    """Like `MutatingAdapter`, but one mode's edits reliably beat every other
+    mode's on the same starting point -- a synthetic, known-best-mode
+    landscape, for proving the bandit actually discriminates rather than
+    merely compiles.
+
+    Both ranges stay strictly below 1.0, same as `MutatingAdapter`'s proven-
+    safe [0.80, 1.00): the seed's circles sit at the tightest radius that
+    doesn't overlap or cross the boundary (`r = min(1/(2 cols), 1/(2 rows))`
+    in grid.py), so *any* growth fails geometry outright on the very first
+    edit, regardless of mode -- that path was tried and produces zero valid
+    candidates ever, which defeats a convergence test before it starts.
+    Instead, `best_mode` shrinks only slightly (`good_range`, close to 1.0)
+    while every other mode shrinks hard (`bad_range`); on any given parent,
+    `best_mode`'s child always has more `total_radius` left than another
+    mode's would from the same starting point, which is a real, valid,
+    comparative signal for `Archive.consider` to reward. Ignores `tier`
+    entirely: the milestone's validation criterion is stated over modes, and
+    under a single-tier run this is what makes the arm set collapse to a
+    clean 3-arm mode bandit with one real answer.
+    """
+
+    def __init__(
+        self,
+        best_mode: Mode,
+        *,
+        line_prefix: str = "    r = ",
+        good_range: tuple[float, float] = (0.97, 0.999),
+        bad_range: tuple[float, float] = (0.80, 0.90),
+        seed: int = 0,
+        prefix_tokens: int = 5000,
+    ) -> None:
+        self.best_mode = best_mode
+        self.line_prefix = line_prefix
+        self.good_range = good_range
+        self.bad_range = bad_range
+        self.rng = random.Random(seed)
+        self.prefix_tokens = prefix_tokens
+        self.calls = 0
+
+    async def propose(self, *, parts: PromptParts, mode: Mode, tier: Tier) -> Proposal:
+        self.calls += 1
+        match = _PARENT_BLOCK.search(parts.volatile_text)
+        if match is None:
+            raise AdapterError("no parent program in the prompt")
+        parent = match.group(1)
+
+        target = next((ln for ln in parent.splitlines() if ln.startswith(self.line_prefix)), None)
+        if target is None:
+            raise AdapterError(f"no line starting {self.line_prefix!r} to edit")
+
+        base = target.split("  # scaled")[0]
+        lo, hi = self.good_range if mode is self.best_mode else self.bad_range
+        factor = round(lo + self.rng.random() * (hi - lo), 4)
+        replacement = f"{base}  # scaled\n    r = r * {factor}"
+
+        text = f"<<<<<<< SEARCH\n{target}\n=======\n{replacement}\n>>>>>>> REPLACE"
+        usage = Usage(input_tokens=180, output_tokens=90, cache_read_input_tokens=4200)
+        return _proposal(text, tier, parts, usage=usage)
+
+    async def count_prefix_tokens(self, parts: PromptParts, tier: Tier) -> int:
+        return self.prefix_tokens

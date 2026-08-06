@@ -1093,3 +1093,38 @@ async def scheduler_history(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.U
     return [
         SchedulerHistoryRow(mode=r["mode"], tier=r["tier"], cost_usd=r["cost_usd"], reward=r["reward"]) for r in rows
     ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class BanditHealth:
+    """The logging-contract checks `--assert-m3` reports: every bandit-driven
+    action's propensity/reward pair resolved, and explore's real spend
+    share -- the ground truth the explore floor exists to guarantee, read
+    directly rather than inferred from `RunHarness.explore_floor_triggers`
+    (which counts interventions, not the outcome those interventions
+    produce)."""
+
+    unresolved: int
+    explore_spend_fraction: float | None
+
+
+async def bandit_health(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> BanditHealth:
+    row = await (
+        await cx.execute(
+            """
+            SELECT
+                (SELECT count(*) FROM action
+                  WHERE run_id = %(run_id)s AND kind = 'generate'
+                    AND propensity IS NOT NULL AND reward IS NULL) AS unresolved,
+                (SELECT sum(cost_usd) FROM action
+                  WHERE run_id = %(run_id)s AND kind = 'generate' AND cost_usd > 0) AS total_cost,
+                (SELECT sum(cost_usd) FROM action
+                  WHERE run_id = %(run_id)s AND kind = 'generate' AND cost_usd > 0 AND mode = 'explore') AS explore_cost
+            """,
+            {"run_id": run_id},
+        )
+    ).fetchone()
+    assert row is not None
+    total = row["total_cost"]
+    fraction = float(row["explore_cost"] or 0) / float(total) if total else None
+    return BanditHealth(unresolved=row["unresolved"], explore_spend_fraction=fraction)

@@ -86,6 +86,9 @@ class RunReport:
     diversity_floor_triggers: int = 0
     verified_count: int = 0
     verify_failures: int = 0
+    unresolved_bandit_actions: int = 0
+    explore_spend_fraction: float | None = None
+    arms_missing_from_strategy_stats: int = 0
 
     @property
     def sampler_bound(self) -> bool:
@@ -202,6 +205,53 @@ class RunReport:
             "recipe_attribution_has_children": (
                 self.recipe_children > 0,
                 f"{self.recipe_children} candidates attributed back to the recipe that produced them",
+            ),
+        }
+
+    def m3_criteria(self) -> dict[str, tuple[bool, str]]:
+        """`--assert-m3`'s checks. The first is the milestone's own stated
+        validation criterion ([docs/plan.md:498](docs/plan.md:498)): "bandit
+        converges to a non-uniform arm distribution on a task with a
+        known-best mode." The rest are the logging contract that makes a
+        converged distribution *auditable* rather than merely observed --
+        every pull resolving to a reward, the explore floor's outcome (not
+        just its intervention count) holding, and `strategy_stats` actually
+        covering what was pulled.
+
+        Meaningful primarily against a task with a real reward differential
+        between arms, such as PR7's `ModeBiasedAdapter` or a live run --
+        `--scheduler static` or a task where no mode is genuinely better
+        will correctly show 0 pulls or a non-discriminating distribution,
+        the same honesty `m1_criteria`/`m2_criteria` already practice.
+        """
+        dist = self.arm_distribution
+        total_pulls = sum(dist.values())
+        if len(dist) > 1 and total_pulls > 0:
+            expected_share = 1.0 / len(dist)
+            max_share = max(dist.values()) / total_pulls
+            non_uniform = max_share > expected_share * 1.15
+            distribution_detail = f"busiest arm {max_share:.1%} of {total_pulls} pulls vs {expected_share:.1%} uniform"
+        else:
+            non_uniform = False
+            distribution_detail = f"{total_pulls} pulls across {len(dist)} arms -- too few to judge"
+
+        explore_detail = (
+            f"{self.explore_spend_fraction:.1%}" if self.explore_spend_fraction is not None else "n/a -- no spend yet"
+        )
+
+        return {
+            "arm_distribution_is_non_uniform": (non_uniform, distribution_detail),
+            "every_bandit_pull_resolved_to_a_reward": (
+                self.unresolved_bandit_actions == 0,
+                f"{self.unresolved_bandit_actions} generate actions carry a propensity but never resolved a reward",
+            ),
+            "explore_floor_was_honoured": (
+                self.explore_spend_fraction is None or self.explore_spend_fraction >= 0.20,
+                f"explore's spend share: {explore_detail}",
+            ),
+            "strategy_stats_covers_every_exercised_arm": (
+                self.arms_missing_from_strategy_stats == 0,
+                f"{self.arms_missing_from_strategy_stats} exercised arms have no strategy_stats row",
             ),
         }
 
@@ -1028,6 +1078,19 @@ async def execute_run(
             stage=harness.scoring_stage,
             direction=task.metric_direction(metric),
         )
+        bandit = await q.bandit_health(cx, run_id)
+        strategy_rows = await q.strategy_stats(
+            cx,
+            run_id=run_id,
+            task_name=task.name,
+            metric=metric,
+            stage=harness.scoring_stage,
+            direction=task.metric_direction(metric),
+        )
+
+    exercised_arms = set(scheduler.distribution()) if scheduler is not None else set()
+    covered_arms = {(row.mode, row.tier) for row in strategy_rows}
+    missing_arms = sum(1 for arm in exercised_arms if (arm.mode.value, arm.tier.value) not in covered_arms)
 
     return RunReport(
         run_id=run_id,
@@ -1059,6 +1122,9 @@ async def execute_run(
         diversity_floor_triggers=harness.diversity_floor_triggers,
         verified_count=harness.verified_count,
         verify_failures=harness.verify_failures,
+        unresolved_bandit_actions=bandit.unresolved,
+        explore_spend_fraction=bandit.explore_spend_fraction,
+        arms_missing_from_strategy_stats=missing_arms,
     )
 
 
