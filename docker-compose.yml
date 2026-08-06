@@ -1,0 +1,29 @@
+# Dev and test database. Port 5433 rather than 5432 so this never collides
+# with a Postgres someone already has running locally.
+#
+# Only tests marked `db` need this up; the fast suite stays daemon-free.
+#
+#   docker compose up -d db
+#   uv run frontier db migrate
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: frontier
+      POSTGRES_PASSWORD: frontier
+      POSTGRES_DB: frontier
+    ports:
+      - "5433:5432"
+    # A named volume rather than tmpfs: `frontier run --resume` reconciles
+    # against a previous run's graph, so losing it on restart would make the
+    # crash-recovery path untestable by hand.
+    volumes:
+      - frontier-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U frontier -d frontier"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  frontier-pgdata:

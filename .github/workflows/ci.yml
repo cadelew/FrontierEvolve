@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --extra dev --extra numpy
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+
+  test:
+    # The sandbox is Seatbelt, which is macOS-only -- running the suite
+    # anywhere else would silently skip the layer most worth testing.
+    runs-on: macos-latest
+    services: {}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --extra dev --extra numpy
+      # No Postgres here: db-marked tests skip cleanly, and the sandbox and
+      # measurement suites are what this runner exists for.
+      - run: uv run python -m pytest -q
+
+  test-db:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: frontier
+          POSTGRES_PASSWORD: frontier
+          POSTGRES_DB: frontier
+        ports: ["5433:5432"]
+        options: >-
+          --health-cmd "pg_isready -U frontier -d frontier"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --extra dev --extra numpy
+      # Linux has no Seatbelt, so the sandbox suite cannot run here. This job
+      # exists for the graph tests; -m db is the whole point of it.
+      - run: uv run python -m pytest -q -m db
+        env:
+          FRONTIER_DSN: postgresql://frontier:frontier@localhost:5433/frontier

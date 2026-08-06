@@ -1,14 +1,32 @@
 """Entry point that runs INSIDE the sandboxed subprocess.
 
-Invoked as: python3 -m frontier.sandbox.driver <request_path> <response_path>
+Invoked as: python3 -m frontier.sandbox.driver <response_fd>
 
-Reads a JSON request describing what to evaluate, applies rlimits, imports
-the candidate module, imports the evaluator module, calls its evaluate(),
-and writes a JSON response. Almost everything is wrapped so failures become
-a response payload rather than an uncaught exception — the runner
-(frontier.eval.local) has much less information to work with if it has to
-synthesize a result from exit code and stderr alone, so every distinguishable
-failure mode gets its own explicit `kind` in the response.
+Reads a JSON request from **stdin**, applies rlimits, imports the candidate
+module, imports the evaluator module, calls its evaluate(), and writes a JSON
+response to an **inherited file descriptor**. Almost everything is wrapped so
+failures become a response payload rather than an uncaught exception — the
+runner (frontier.eval.local) has much less information to work with if it has
+to synthesize a result from exit code and stderr alone, so every
+distinguishable failure mode gets its own explicit `kind` in the response.
+
+Neither channel is a path, and that is the point. Seatbelt's rules are
+path-based, and the profile has to grant the candidate write access to the
+scratch directory, so any file the driver could write there the candidate
+could write too — and any file the driver could read, the candidate could
+read. Descriptors are capabilities rather than paths, so:
+
+  - the candidate can no longer read its own stage, shard_id, or seed, which
+    it could previously just read back out of request.json in its cwd; and
+  - the response channel is closed immediately after the driver writes to it,
+    so nothing running later (an atexit handler, say) can append to it.
+
+A candidate can still *guess* the descriptor number and write to it. That
+cannot forge a success: the driver's own write happens after evaluate()
+returns and is the last thing on the channel, the runner reads the final
+frame, and a forced kill causes the runner to discard the channel contents
+entirely. The worst a candidate achieves is corrupting its own result into a
+failure, which it could do far more easily by crashing.
 
 Response `kind` values and what they mean to the runner:
 
@@ -26,13 +44,13 @@ Response `kind` values and what they mean to the runner:
                                (INFRA_ERROR): the task definition is broken,
                                not the candidate.
 
-If the process dies before writing any response file at all — a signal, an
-os._exit() call, a disk-full on the final write — there is no response for
-the runner to read, by construction. This is deliberate: it means a
-candidate cannot fake a success by exiting early (e.g. `sys.exit(0)`) hoping
-a clean exit code reads as "passed" — the runner never treats a missing
-response as anything but a failure attributable to the candidate (see
-frontier.eval.local's result-synthesis rule).
+If the process dies before writing any response at all — a signal, an
+os._exit() call, a closed channel — there is nothing for the runner to read,
+by construction. This is deliberate: it means a candidate cannot fake a
+success by exiting early (e.g. `sys.exit(0)`) hoping a clean exit code reads
+as "passed" — the runner never treats a missing response as anything but a
+failure attributable to the candidate (see frontier.eval.local's
+result-synthesis rule).
 """
 
 from __future__ import annotations
@@ -40,11 +58,18 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import json
+import os
 import sys
 import traceback
 import types
 
 from frontier.sandbox.rlimits import apply_rlimits
+
+# Tracebacks are the only unbounded field in a response, and the response now
+# travels through a pipe with a finite buffer. The runner truncates to 2000
+# characters anyway, so this bound discards nothing anyone reads while
+# keeping the whole payload far below any plausible pipe capacity.
+_TRACEBACK_LIMIT = 4000
 
 # QOS_CLASS_USER_INITIATED from Apple's sys/qos.h, verified empirically
 # against this machine (pthread_set_qos_class_self_np + a readback via
@@ -72,6 +97,10 @@ def _elevate_qos() -> None:
         pass
 
 
+def _tb() -> str:
+    return traceback.format_exc()[-_TRACEBACK_LIMIT:]
+
+
 def _load_module(path: str, name: str) -> types.ModuleType:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
@@ -96,7 +125,7 @@ def _run(request: dict) -> dict:
         return {
             "kind": "driver_error",
             "message": "failed to load evaluator module",
-            "traceback": traceback.format_exc(),
+            "traceback": _tb(),
         }
 
     evaluate_fn = getattr(evaluator_module, "evaluate", None)
@@ -114,13 +143,13 @@ def _run(request: dict) -> dict:
         return {
             "kind": "candidate_import_error",
             "error_type": "no_parse",
-            "traceback": traceback.format_exc(),
+            "traceback": _tb(),
         }
     except BaseException:
         return {
             "kind": "candidate_import_error",
             "error_type": "no_compile",
-            "traceback": traceback.format_exc(),
+            "traceback": _tb(),
         }
 
     # Call evaluate(). Any exception here — including one raised by
@@ -133,7 +162,7 @@ def _run(request: dict) -> dict:
     except BaseException:
         return {
             "kind": "candidate_crash",
-            "traceback": traceback.format_exc(),
+            "traceback": _tb(),
         }
 
     # Deferred import: only needed for the isinstance check below, and
@@ -152,14 +181,12 @@ def _run(request: dict) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
-        print(f"usage: {argv[0]} <request_path> <response_path>", file=sys.stderr)
+    if len(argv) != 2:
+        print(f"usage: {argv[0]} <response_fd>", file=sys.stderr)
         return 2
 
-    request_path, response_path = argv[1], argv[2]
-
-    with open(request_path, "r", encoding="utf-8") as f:
-        request = json.load(f)
+    response_fd = int(argv[1])
+    request = json.loads(sys.stdin.read())
 
     apply_rlimits(cpu_seconds=float(request["cpu_seconds"]))
     if request.get("elevate_qos", False):
@@ -169,8 +196,14 @@ def main(argv: list[str]) -> int:
 
     # Last, simplest possible operation: minimize the chance that the
     # response-write step itself is where an unhandled failure happens.
-    with open(response_path, "w", encoding="utf-8") as f:
-        json.dump(response, f)
+    # One newline-terminated frame, then close — closing is what stops
+    # anything running after us (an atexit handler registered by candidate
+    # code) from appending a second frame the runner would read instead.
+    payload = (json.dumps(response) + "\n").encode("utf-8")
+    try:
+        os.write(response_fd, payload)
+    finally:
+        os.close(response_fd)
 
     return 0
 

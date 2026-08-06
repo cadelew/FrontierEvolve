@@ -1,0 +1,317 @@
+"""Command line entry point."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import decimal
+import pathlib
+import sys
+import tempfile
+import uuid
+from typing import TYPE_CHECKING, Any
+
+from frontier.llm.routing import Tier
+
+if TYPE_CHECKING:
+    from frontier.run import RunReport
+
+_TIER_NAMES = {t.value: t for t in Tier}
+
+
+def _cmd_db(args: argparse.Namespace) -> int:
+    from frontier.graph.store import apply_migrations, default_dsn, pending_migrations
+
+    dsn = args.dsn or default_dsn()
+
+    if args.db_action == "status":
+        pending = pending_migrations(dsn)
+        print(f"database: {dsn}")
+        print("pending migrations:", ", ".join(pending) if pending else "none")
+        return 0
+
+    applied = apply_migrations(dsn)
+    print(f"applied {len(applied)} migration(s): {', '.join(applied)}" if applied else "schema already up to date")
+    return 0
+
+
+def _load_dotenv() -> None:
+    """Read .env if present, tolerating whitespace around `=`.
+
+    Deliberately does not overwrite an already-set variable: an explicitly
+    exported key should win over a file.
+    """
+    import os
+
+    path = pathlib.Path(".env")
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+def _build_adapter(args: argparse.Namespace) -> Any:
+    from frontier.llm.fake import MutatingAdapter, ReplayAdapter
+
+    if args.adapter == "fake":
+        # Applicable diffs with deliberate repeats, so a free run exercises
+        # the whole pipeline including the memo path.
+        return MutatingAdapter(seed=args.seed)
+    if args.adapter == "replay":
+        if not args.cassette:
+            raise SystemExit("--adapter replay needs --cassette")
+        return ReplayAdapter(args.cassette)
+
+    _load_dotenv()
+    from frontier.llm.adapter import AnthropicAdapter
+
+    return AnthropicAdapter(max_tokens=args.max_tokens, effort=args.effort)
+
+
+async def _run(args: argparse.Namespace) -> int:
+    from bench.registry import resolve
+    from frontier.context import build_recipe
+    from frontier.control.loop import RunConfig
+    from frontier.graph.store import GraphStore, default_dsn
+    from frontier.run import execute_run, seed_program
+    from frontier.store import ContentStore
+    from frontier.tasks import load_spec
+
+    task = load_spec(resolve(args.task))
+    tiers = frozenset(_TIER_NAMES[name] for name in args.tiers)
+    recipe = build_recipe(args.recipe)
+    resume_run_id = uuid.UUID(args.resume) if args.resume else None
+
+    config = RunConfig(
+        task_ref=args.task,
+        seed=args.seed,
+        max_candidates=args.max_candidates,
+        budget_usd=decimal.Decimal(str(args.budget_usd)),
+        wall_clock_s=args.wall_clock_s,
+        sampler_concurrency=args.sampler_concurrency,
+        evaluator_concurrency=args.evaluator_concurrency,
+    )
+
+    work_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-run"))
+    store = ContentStore(work_root / "cas")
+    adapter = _build_adapter(args)
+
+    graph = await GraphStore.connect(args.dsn or default_dsn())
+    try:
+        report = await execute_run(
+            task=task,
+            graph=graph,
+            adapter=adapter,
+            config=config,
+            seed_source=seed_program(task),
+            work_root=work_root,
+            store=store,
+            allowed_tiers=tiers,
+            cache_namespace=args.cache_namespace,
+            stages=tuple(args.stages) if args.stages else None,
+            recipe=recipe,
+            skip_preflight=args.adapter != "anthropic",
+            resume_run_id=resume_run_id,
+        )
+    finally:
+        await graph.close()
+
+    _print_report(report, assert_m1=args.assert_m1, assert_m2=args.assert_m2)
+    ok = True
+    if args.assert_m1:
+        ok = ok and all(pass_ for pass_, _ in report.m1_criteria().values())
+    if args.assert_m2:
+        ok = ok and all(pass_ for pass_, _ in report.m2_criteria().values())
+    return 0 if ok else 1
+
+
+def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False) -> None:
+    s = report.summary
+    print()
+    print(f"run          {report.run_id}")
+    print(f"stopped      {s.stop_reason.value}")
+    print(f"wall         {s.wall_s:.1f}s")
+    print(f"spent        ${s.spent_usd}")
+    print()
+    print(f"admitted     {report.admitted}")
+    print(f"evaluated    {s.candidates_evaluated}")
+    print(f"subprocesses {report.subprocess_count}")
+    print(f"memo hits    {report.cache_hits}")
+    if report.best_score is not None:
+        print(f"best score   {report.best_score:.6g} at {report.best_stage}")
+    if report.archive_size:
+        print(
+            f"archive      {report.archive_size} cells occupied ({report.archive_occupancy:.1%}), recipe={report.recipe}"
+        )
+    if report.prefix_tokens:
+        print()
+        print("cacheable prefix:")
+        for model, tokens in sorted(report.prefix_tokens.items()):
+            print(f"  {model:<20} {tokens} tokens")
+    if report.sampling is not None and report.sampling.samples:
+        st = report.sampling
+        print()
+        print(
+            f"sampling     {st.samples} samples  "
+            f"median {st.median_fresh_input_tokens} fresh + {st.median_cache_read_tokens} cached in, "
+            f"{st.median_output_tokens} out"
+        )
+        print(f"             {st.cached_input_fraction:.1%} of input served from cache")
+        if report.mean_eval_s:
+            print(f"             evaluation averages {report.mean_eval_s * 1000:.0f} ms per stage")
+    if report.gate_rejections:
+        print()
+        print("gate rejections (all typed -- none unhandled):")
+        for reason, count in sorted(report.gate_rejections.items(), key=lambda kv: -kv[1]):
+            print(f"  {reason:<24} {count}")
+    for pool_name, stats in (("sampler", s.sampler), ("evaluator", s.evaluator)):
+        if stats is not None:
+            print()
+            print(
+                f"{pool_name:<10} idle {stats.idle_fraction:.1%}  "
+                f"queue occupied {stats.queue_nonempty_fraction:.1%}  "
+                f"peak in-flight {stats.max_in_flight}/{stats.limit}"
+            )
+    if assert_m1:
+        print()
+        print("M1 criteria:")
+        for name, (ok, detail) in report.m1_criteria().items():
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name:<36} {detail}")
+    if assert_m2:
+        print()
+        print("M2 criteria:")
+        for name, (ok, detail) in report.m2_criteria().items():
+            print(f"  [{'PASS' if ok else 'FAIL'}] {name:<44} {detail}")
+
+
+async def _report(args: argparse.Namespace) -> int:
+    if not args.recipes:
+        raise SystemExit("frontier report needs a report type, e.g. --recipes")
+
+    from bench.registry import resolve
+    from frontier.graph import queries as q
+    from frontier.graph.store import GraphStore, default_dsn
+    from frontier.tasks import load_spec
+
+    task = load_spec(resolve(args.task))
+    metric = task.metrics[0].name
+    run_id = uuid.UUID(args.run_id) if args.run_id else None
+
+    graph = await GraphStore.connect(args.dsn or default_dsn())
+    try:
+        async with graph.tx() as cx:
+            stats = await q.recipe_attribution(
+                cx,
+                run_id=run_id,
+                task_name=task.name,
+                metric=metric,
+                stage=task.scoring_stage,
+                direction=task.metric_direction(metric),
+            )
+    finally:
+        await graph.close()
+
+    _print_recipe_stats(stats)
+    return 0
+
+
+def _print_recipe_stats(stats: list[Any]) -> None:
+    if not stats:
+        print("no recipe-attributed actions recorded for this task yet")
+        return
+    print(
+        f"{'recipe':<18}{'children':>9}{'improved':>9}{'rate':>8}{'mean_delta':>12}{'cost_usd':>10}{'dup':>6}{'imp/$':>9}"
+    )
+    for s in sorted(stats, key=lambda s: -s.improvement_per_dollar):
+        print(
+            f"{s.recipe:<18}{s.children:>9}{s.improved:>9}{s.improvement_rate:>7.1%}"
+            f"{s.mean_delta:>12.4f}{float(s.cost_usd):>10.4f}{s.duplicates:>6}{s.improvement_per_dollar:>9.2f}"
+        )
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    return asyncio.run(_run(args))
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    return asyncio.run(_report(args))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="frontier", description="graph-directed evolutionary coding agent")
+    parser.add_argument("--dsn", default=None, help="Postgres DSN (default: $FRONTIER_DSN)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    db = sub.add_parser("db", help="schema management")
+    db.add_argument("db_action", choices=["migrate", "status"], nargs="?", default="migrate")
+    db.set_defaults(func=_cmd_db)
+
+    run = sub.add_parser("run", help="run a search")
+    run.add_argument("--task", default="circle_packing")
+    run.add_argument("--seed", type=int, default=0)
+    run.add_argument("--max-candidates", type=int, default=200)
+    run.add_argument("--budget-usd", type=float, default=1.0, help="hard ceiling; the run stops at 100%%")
+    run.add_argument("--wall-clock-s", type=float, default=None)
+    run.add_argument("--sampler-concurrency", type=int, default=8)
+    run.add_argument("--evaluator-concurrency", type=int, default=4)
+    run.add_argument(
+        "--tiers",
+        nargs="+",
+        default=["cheap"],
+        choices=sorted(_TIER_NAMES),
+        help="which model tiers may be used. Defaults to cheap only: tier choice is a spending decision, "
+        "so the expensive ones are opt-in rather than opt-out.",
+    )
+    run.add_argument("--adapter", default="fake", choices=["fake", "replay", "anthropic"])
+    run.add_argument("--cassette", default=None)
+    run.add_argument("--cache-namespace", default="")
+    run.add_argument("--stages", nargs="*", default=None)
+    run.add_argument(
+        "--recipe",
+        default="best_only",
+        choices=["best_only", "top_k", "cell_neighbours", "near_miss"],
+        help="which context recipe selects what a Generator sees. Defaults to best_only, which is M1's behaviour.",
+    )
+    run.add_argument(
+        "--resume",
+        default=None,
+        metavar="RUN_ID",
+        help="continue an existing run instead of starting one. Refuses if --task, the runtime image, "
+        "the normalizer, or the harness version differ from what the run was started under.",
+    )
+    run.add_argument("--work-root", default=None)
+    run.add_argument("--max-tokens", type=int, default=2048)
+    run.add_argument("--effort", default="medium")
+    run.add_argument("--assert-m1", action="store_true", help="exit non-zero if a milestone criterion fails")
+    run.add_argument(
+        "--assert-m2",
+        action="store_true",
+        help="exit non-zero unless the archive filled more than one cell, every successfully evaluated candidate "
+        "carries a cell and a recipe, inspired_by exceeds the candidate count, and recipe_attribution has children",
+    )
+    run.set_defaults(func=_cmd_run)
+
+    report = sub.add_parser("report", help="attribution reports over recorded runs")
+    report.add_argument("--task", default="circle_packing")
+    report.add_argument(
+        "--run-id", default=None, metavar="RUN_ID", help="scope to one run; default: every run of --task"
+    )
+    report.add_argument(
+        "--recipes", action="store_true", help="recipe_attribution stats -- which context recipe wins, at what cost"
+    )
+    report.set_defaults(func=_cmd_report)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

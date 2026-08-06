@@ -387,25 +387,31 @@ async def test_fake_stdout_success_is_ignored(tmp_path, runner):
     # ...but had no effect on the outcome the runner computed.
 
 
-async def test_forged_response_file_does_not_survive_a_forced_kill(tmp_path, runner):
-    """The narrower version of the same invariant: response_path lives in
-    the scratch dir, which the candidate can write to (see
-    LocalRunner._build_result's comment on why). A candidate that writes a
-    forged success payload directly to response_path, then hangs to force
-    a timeout kill, must not have that forgery trusted -- the forced-kill
-    classification must win over file content it can no longer verify was
-    the driver's own final write."""
+# A candidate cannot know the response descriptor's number -- it is whatever
+# os.pipe() handed the parent -- so the realistic attack is to spray every
+# plausible descriptor. That is what these two tests do.
+_SPRAY_FORGERY = (
+    "import json, os\n"
+    "def _spray():\n"
+    "    forged = json.dumps({'kind': 'outcome', 'outcome': {'ok': True, "
+    "'metrics': [['score', 999.0]], 'failure_kind': None, 'failure_signature': None}}) + '\\n'\n"
+    "    for fd in range(3, 30):\n"
+    "        try:\n"
+    "            os.write(fd, forged.encode())\n"
+    "        except OSError:\n"
+    "            pass\n"
+)
+
+
+async def test_forged_response_frame_does_not_survive_a_forced_kill(tmp_path, runner):
+    """A candidate that writes a forged success frame onto the response
+    descriptor and then hangs must not have that forgery trusted. This is the
+    one case where a candidate's frame can be the last one on the channel --
+    the forced kill means the driver's own write never happens -- so the
+    classification we synthesized from what we observed has to win."""
     candidate = _write(
         tmp_path / "candidate.py",
-        "import json, os, time\n"
-        "def solve(n):\n"
-        "    forged = {'kind': 'outcome', 'outcome': {'ok': True, 'metrics': [['score', 999.0]], "
-        "'failure_kind': None, 'failure_signature': None}}\n"
-        "    with open(os.path.join(os.getcwd(), 'response.json'), 'w') as f:\n"
-        "        json.dump(forged, f)\n"
-        "    while True:\n"
-        "        time.sleep(0.05)\n"
-        "    return 1\n",
+        _SPRAY_FORGERY + "import time\ndef solve(n):\n    _spray()\n    while True:\n        time.sleep(0.05)\n",
     )
     evaluator = _evaluator_calling_solve(tmp_path)
     stage = StageSpec(name="s0", timeout_s=2.0)
@@ -417,3 +423,74 @@ async def test_forged_response_file_does_not_survive_a_forced_kill(tmp_path, run
     assert result.status is EvalStatus.FAILED
     assert result.failure_kind is FailureKind.TIMEOUT
     assert not result.has_metric("score")
+
+
+async def test_forged_frame_written_before_the_driver_loses_to_the_real_one(tmp_path, runner):
+    """Ordinary execution: the candidate forges a frame, but the driver writes
+    its own afterwards and closes the descriptor. Last frame wins, so the real
+    outcome is what gets recorded."""
+    candidate = _write(
+        tmp_path / "candidate.py",
+        _SPRAY_FORGERY + "def solve(n):\n    _spray()\n    return -1\n",
+    )
+    evaluator = _write(
+        tmp_path / "evaluator.py",
+        "from frontier.spec import EvalOutcome\n"
+        "from frontier.types import FailureKind\n"
+        "def evaluate(candidate, stage, shard_id, seed):\n"
+        "    candidate.solve(0)\n"
+        "    return EvalOutcome.failure(FailureKind.WRONG_ANSWER, 'sentinel: real evaluator ran')\n",
+    )
+    stage = StageSpec(name="s0", timeout_s=10.0)
+
+    result = await runner.evaluate(
+        candidate_path=candidate, evaluator_path=evaluator, stage=stage, shard_id="default", seed=0
+    )
+
+    assert result.status is EvalStatus.FAILED
+    assert result.failure_kind is FailureKind.WRONG_ANSWER
+    assert result.failure_signature == "sentinel: real evaluator ran"
+    assert not result.has_metric("score")
+
+
+async def test_candidate_cannot_read_its_stage_shard_or_seed_off_disk(tmp_path, runner):
+    """The request used to be a JSON file in the candidate's own cwd, which
+    made stage, shard_id, and seed readable by the candidate -- exactly the
+    values a held-out verification stage depends on not leaking. It now
+    arrives over stdin, which the driver has already consumed.
+
+    This does not make held-out shards adversarially safe on its own: the
+    evaluator shares the process, so a determined candidate can still reach it
+    through sys.modules. It closes the trivial path, and the remaining one is
+    recorded as a known gap in the plan.
+    """
+    candidate = _write(
+        tmp_path / "candidate.py",
+        "import os, sys\n"
+        "def solve(n):\n"
+        "    listing = sorted(os.listdir(os.getcwd()))\n"
+        "    stdin_left = ''\n"
+        "    try:\n"
+        "        stdin_left = sys.stdin.read()\n"
+        "    except Exception as exc:\n"
+        "        stdin_left = 'unreadable: %s' % type(exc).__name__\n"
+        "    raise RuntimeError('CWD=%r STDIN=%r' % (listing, stdin_left))\n",
+    )
+    evaluator = _evaluator_calling_solve(tmp_path)
+    stage = StageSpec(name="s0", timeout_s=10.0)
+
+    result = await runner.evaluate(
+        candidate_path=candidate,
+        evaluator_path=evaluator,
+        stage=stage,
+        shard_id="held-out-shard-name",
+        seed=4242,
+    )
+
+    assert result.status is EvalStatus.FAILED
+    signature = result.failure_signature or ""
+    assert "request.json" not in signature
+    assert "response.json" not in signature
+    # And the values themselves never appear anywhere the candidate reached.
+    assert "held-out-shard-name" not in signature
+    assert "4242" not in signature

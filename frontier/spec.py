@@ -22,7 +22,7 @@ import dataclasses
 import enum
 import pathlib
 
-from frontier.types import FailureKind, INFRA_FAILURE_KINDS, MetricDirection
+from frontier.types import INFRA_FAILURE_KINDS, FailureKind, MetricDirection
 
 
 class EvalMode(enum.Enum):
@@ -49,6 +49,53 @@ class MetricSpec:
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class DescriptorSpec:
+    """One axis of a MAP-Elites grid.
+
+    A descriptor is a metric name, not a new evaluator concept -- it rides the
+    same channel as any other metric (`EvalOutcome.success(**metrics)`), so
+    declaring one requires no schema change and no new plumbing between the
+    evaluator and the database. What makes a metric a *descriptor* rather than
+    an objective is purely that something bins it into `edges` and uses the
+    bin as a grid coordinate instead of a score to maximize.
+
+    `edges` are ascending bin boundaries, producing `len(edges) + 1` bins (the
+    two open-ended outer bins included). Four edges means five bins; keep this
+    small on purpose -- at the run sizes affordable here (tens to low hundreds
+    of candidates), a fine grid is mostly empty cells, and an archive that is
+    90% holes conveys nothing a plain list wouldn't.
+    """
+
+    name: str
+    edges: tuple[float, ...]
+    stage: str | None = None
+    """Which stage's value to read. None means the task's scoring stage --
+    the same stage the objective is read from, so a descriptor and the score
+    it accompanies always describe the same run of the program."""
+
+    def __post_init__(self) -> None:
+        if len(self.edges) < 1:
+            raise ValueError(f"descriptor {self.name!r}: needs at least one bin edge")
+        if list(self.edges) != sorted(self.edges):
+            raise ValueError(f"descriptor {self.name!r}: edges must be ascending, got {self.edges!r}")
+
+    @property
+    def bins(self) -> int:
+        return len(self.edges) + 1
+
+    def bin_of(self, value: float) -> int:
+        """Which of `self.bins` bins `value` falls into, by linear scan.
+
+        `edges` has at most a handful of entries by design, so bisect would be
+        premature -- this is never the hot path.
+        """
+        for i, edge in enumerate(self.edges):
+            if value < edge:
+                return i
+        return len(self.edges)
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class StageSpec:
     """One step of a task's evaluation cascade.
 
@@ -63,6 +110,27 @@ class StageSpec:
     shard_ids: tuple[str, ...] = ("default",)
     memory_limit_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB default
     cpu_seconds: float | None = None  # defaults to timeout_s if unset
+    verification: bool = False
+    """Whether this stage verifies rather than scores.
+
+    A held-out stage exists to check that a candidate generalizes past the
+    instance the search optimized against. If its score were fed back as the
+    objective, the search would optimize against it directly and the stage
+    would be verifying nothing -- the held-out data would be held out from
+    the *prompt* and not from the *selection pressure*, which is the half
+    that matters. So a verification stage is run, recorded, and never used to
+    choose a parent or shown as feedback."""
+
+    depends_on_shard: bool = True
+    depends_on_seed: bool = True
+    """Whether this stage's *result* can differ by shard or seed. A stage 0
+    that only parses and imports the candidate depends on neither, so both are
+    declared False and the memo key substitutes a wildcard — one stage-0
+    evaluation then serves every shard and every seed. That is the cheapest
+    and highest-frequency cache hit in the system. Defaults are True because
+    assuming independence when it doesn't hold serves a wrong cached result,
+    which is the worst failure mode available here."""
+
     max_coefficient_of_variation: float = 0.20
     """Measurement mode only. If the stddev/mean across repeats exceeds
     this fraction for any metric, the result is rejected as untrustworthy
@@ -76,8 +144,7 @@ class StageSpec:
             raise ValueError(f"stage {self.name!r}: timeout_s must be > 0")
         if self.mode is EvalMode.MEASUREMENT and self.repeats < 3:
             raise ValueError(
-                f"stage {self.name!r}: measurement mode needs repeats >= 3 "
-                "to compute a meaningful variance"
+                f"stage {self.name!r}: measurement mode needs repeats >= 3 to compute a meaningful variance"
             )
         if self.mode is EvalMode.THROUGHPUT and self.repeats != 1:
             raise ValueError(
@@ -85,9 +152,7 @@ class StageSpec:
                 "repeats > 1 (that's what measurement mode is for)"
             )
         if self.max_coefficient_of_variation <= 0:
-            raise ValueError(
-                f"stage {self.name!r}: max_coefficient_of_variation must be > 0"
-            )
+            raise ValueError(f"stage {self.name!r}: max_coefficient_of_variation must be > 0")
 
     @property
     def effective_cpu_seconds(self) -> float:
@@ -105,8 +170,26 @@ class TaskSpec:
     stages: tuple[StageSpec, ...]
     deterministic: bool = True
     evaluator_version: str = "1"
+    required_symbols: tuple[str, ...] = ()
+    """Top-level names a candidate must define. Checked by the gate before
+    any subprocess is spawned -- a candidate missing `pack` entirely is a
+    parse-level mistake, and paying a sandbox spawn to discover that is the
+    kind of waste the cascade exists to avoid."""
+    normalization: str = "ast"
+    """How candidate programs are canonicalized before hashing for dedup.
+    "ast" ignores comments, docstrings, and formatting; "exact" hashes the
+    bytes. The escape hatch exists because AST normalization discards
+    docstrings, which a candidate could in principle read via __doc__ — rare,
+    but a task that does so must be able to opt out rather than silently
+    share a memo row with a semantically different program."""
+    descriptors: tuple[DescriptorSpec, ...] = ()
+    """The axes of a MAP-Elites grid over this task's candidates. Empty means
+    no grid -- a task opts in by declaring these, and nothing about M1's
+    best-so-far behaviour changes for a task that doesn't."""
 
     def __post_init__(self) -> None:
+        if self.normalization not in ("ast", "exact"):
+            raise ValueError(f"task {self.name!r}: normalization must be 'ast' or 'exact', got {self.normalization!r}")
         if not self.metrics:
             raise ValueError(f"task {self.name!r}: must declare at least one metric")
         if not self.stages:
@@ -118,9 +201,13 @@ class TaskSpec:
         if len(stage_names) != len(set(stage_names)):
             raise ValueError(f"task {self.name!r}: duplicate stage names in {stage_names}")
         if not self.evaluator_path.exists():
-            raise ValueError(
-                f"task {self.name!r}: evaluator_path does not exist: {self.evaluator_path}"
-            )
+            raise ValueError(f"task {self.name!r}: evaluator_path does not exist: {self.evaluator_path}")
+        descriptor_names = [d.name for d in self.descriptors]
+        if len(descriptor_names) != len(set(descriptor_names)):
+            raise ValueError(f"task {self.name!r}: duplicate descriptor names in {descriptor_names}")
+        for d in self.descriptors:
+            if d.stage is not None:
+                self.stage(d.stage)  # raises KeyError with a useful message if unknown
 
     def metric_direction(self, name: str) -> MetricDirection:
         for m in self.metrics:
@@ -137,6 +224,18 @@ class TaskSpec:
     @property
     def stage_names_in_order(self) -> tuple[str, ...]:
         return tuple(s.name for s in self.stages)
+
+    @property
+    def scoring_stage(self) -> str:
+        """The deepest stage whose score the search may optimize against.
+
+        Deliberately not "the last stage": the last stage is usually the
+        held-out one, and selecting on it would make it verify nothing.
+        """
+        scoring = [s.name for s in self.stages if not s.verification]
+        if not scoring:
+            raise ValueError(f"task {self.name!r}: every stage is verification-only, so nothing can be scored")
+        return scoring[-1]
 
 
 # --------------------------------------------------------------------------
@@ -183,18 +282,17 @@ class EvalOutcome:
             # assigns it when the driver itself fails to run (crashed before
             # producing a result, wrote malformed JSON, etc).
             raise ValueError(
-                "evaluators must not report INFRA_ERROR — that outcome is "
-                "reserved for harness-detected failures"
+                "evaluators must not report INFRA_ERROR — that outcome is reserved for harness-detected failures"
             )
 
     @classmethod
-    def success(cls, **metrics: float) -> "EvalOutcome":
+    def success(cls, **metrics: float) -> EvalOutcome:
         if not metrics:
             raise ValueError("success() requires at least one metric=value")
         return cls(ok=True, metrics=tuple(metrics.items()))
 
     @classmethod
-    def failure(cls, kind: FailureKind, signature: str = "") -> "EvalOutcome":
+    def failure(cls, kind: FailureKind, signature: str = "") -> EvalOutcome:
         return cls(ok=False, failure_kind=kind, failure_signature=signature or None)
 
     def to_json_dict(self) -> dict:
@@ -206,7 +304,7 @@ class EvalOutcome:
         }
 
     @classmethod
-    def from_json_dict(cls, d: dict) -> "EvalOutcome":
+    def from_json_dict(cls, d: dict) -> EvalOutcome:
         return cls(
             ok=d["ok"],
             metrics=tuple((name, value) for name, value in d.get("metrics", [])),

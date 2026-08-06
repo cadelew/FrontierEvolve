@@ -4,25 +4,86 @@ version = "0.1.0"
 description = "A graph-directed evolutionary coding agent"
 requires-python = ">=3.11"
 dependencies = [
+    "anthropic>=0.40",
     "psutil>=7.2.2",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
     "zstandard>=0.22",
 ]
 
 [project.optional-dependencies]
 dev = [
+    "mypy>=1.13",
     "pytest>=8.0",
     "pytest-asyncio>=1.4.0",
     "pytest-timeout>=2.3",
-    "threadpoolctl>=3.6.0",
+    "ruff>=0.9",
+    "types-psutil>=6",
 ]
 numpy = [
     "numpy>=1.26",
 ]
 
+[project.scripts]
+frontier = "frontier.cli:main"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 timeout = 60
 asyncio_mode = "auto"
+# Default run stays fast, offline, and free. Opt in with `-m network` or
+# `-m live`; `-m live` is the only one that costs money.
+addopts = "-m 'not network and not live'"
+markers = [
+    "slow: multi-second; excluded from the fast loop",
+    "db: needs Postgres (skips cleanly if unreachable; `docker compose up -d db`)",
+    "sandbox: spawns real sandboxed subprocesses",
+    "network: hits the Anthropic API but costs ~nothing (count_tokens)",
+    "live: hits the Anthropic API and costs real money",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # import sorting
+    "UP",       # pyupgrade
+    "B",        # bugbear
+    "C4",       # comprehensions
+    "SIM",      # simplify
+    "RUF",
+]
+ignore = [
+    "E501",     # line length is the formatter's job, not the linter's
+    "B008",     # function call in default arg — never used here
+    "SIM108",   # ternaries are not always clearer than an if/else
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests deliberately build malformed inputs and assert on broad exceptions.
+"tests/*" = ["B017", "B011"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["frontier", "bench"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_unreachable = true
+no_implicit_optional = true
+strict_equality = true
+
+[[tool.mypy.overrides]]
+# Evaluators and candidates are user-supplied code run inside the sandbox;
+# the driver hands them an already-imported module of unknown shape, so
+# annotating against it would be annotating a lie.
+module = ["bench.tasks.*"]
+disallow_untyped_defs = false
 
 [build-system]
 requires = ["hatchling"]
