@@ -41,8 +41,11 @@ from frontier.spec import TaskSpec
 from frontier.store import ContentStore
 
 # Cold start: no statistics exist, so cycle the modes rather than pretending
-# to choose. The bandit that replaces this is M3.
-_COLD_START_MODES = (Mode.REFINE, Mode.REFINE, Mode.REFINE, Mode.EXPLORE)
+# to choose. The bandit that replaces this is M3 -- and until PR4 wires it
+# in, this rotation *is* mode selection, which is why RECOMBINE is in it:
+# it needs to actually run somewhere before there is a bandit to learn it's
+# worth running. DEBUG stays out; it needs the failure-retry loop (M4).
+_COLD_START_MODES = (Mode.REFINE, Mode.REFINE, Mode.EXPLORE, Mode.RECOMBINE)
 
 
 @dataclasses.dataclass
@@ -564,6 +567,25 @@ class RunHarness:
                     dst_id=shown_id,
                     payload={"mode": mode.value, "tier": outcome.tier.value},
                 )
+            if mode is Mode.RECOMBINE and selection is not None:
+                # Distinct from `inspired_by`, which every mode writes for
+                # every shown program: `combines` marks specifically which
+                # of them this diff was asked to merge from, queryable
+                # without joining back to the producing action's mode. The
+                # DAG trigger enforces the same generation-strictly-increases
+                # constraint it does for `derived_from`; `next_generation`
+                # above was already computed over every shown id (base and
+                # context alike), so that constraint already holds here too.
+                for elite in selection.context:
+                    await q.add_edge(
+                        cx,
+                        run_id=self.run_id,
+                        kind="combines",
+                        src_type="candidate",
+                        src_id=candidate_id,
+                        dst_type="candidate",
+                        dst_id=elite.candidate_id,
+                    )
 
         self.patch_depths[candidate_id] = storage.patch_depth
         self.generations[candidate_id] = generation
