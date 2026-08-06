@@ -159,6 +159,8 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
             print(
                 f"  floors forced: explore {report.explore_floor_triggers}, diversity {report.diversity_floor_triggers}"
             )
+        if report.verified_count:
+            print(f"  verified {report.verified_count} candidates, {report.verify_failures} failed held-out")
     if report.prefix_tokens:
         print()
         print("cacheable prefix:")

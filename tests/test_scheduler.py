@@ -12,7 +12,8 @@ import random
 
 import pytest
 
-from frontier.control.sched import Arm, CostTracker, DiscountedUCB, reward_for
+from frontier.control.sched import ArchiveAdmissionVerifyPolicy, Arm, CostTracker, DiscountedUCB, reward_for
+from frontier.eval.cascade import CascadeResult
 from frontier.llm.routing import Mode, Tier
 
 A = Arm(Mode.REFINE, Tier.CHEAP)
@@ -313,3 +314,29 @@ def test_distribution_is_uniform_over_a_uniformly_rewarded_pair():
 
     ratio = picks[A] / picks[B]
     assert 0.5 < ratio < 2.0
+
+
+# -- ArchiveAdmissionVerifyPolicy ---------------------------------------------
+
+_RESULT = CascadeResult(
+    stages=(), reached=None, ok=True, terminal_failure=None, subprocess_count=0, cache_hits=0, wall_s=0.0
+)
+_FAILED_RESULT = CascadeResult(
+    stages=(), reached=None, ok=False, terminal_failure=None, subprocess_count=0, cache_hits=0, wall_s=0.0
+)
+
+
+def test_verify_policy_verifies_an_admitted_candidate():
+    assert ArchiveAdmissionVerifyPolicy().should_verify(admitted=True, result=_RESULT) is True
+
+
+def test_verify_policy_skips_a_candidate_that_was_not_admitted():
+    assert ArchiveAdmissionVerifyPolicy().should_verify(admitted=False, result=_RESULT) is False
+
+
+def test_verify_policy_reads_only_admitted_not_the_result():
+    """The policy's whole point is to reuse the archive's own admission
+    signal rather than re-deriving one from the result -- a failed result
+    that somehow got admitted should still verify, and vice versa."""
+    assert ArchiveAdmissionVerifyPolicy().should_verify(admitted=True, result=_FAILED_RESULT) is True
+    assert ArchiveAdmissionVerifyPolicy().should_verify(admitted=False, result=_RESULT) is False

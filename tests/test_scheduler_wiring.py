@@ -49,6 +49,7 @@ async def _run(
     seed=5,
     cache_namespace="scheduler-wiring",
     tiers=frozenset({Tier.CHEAP}),
+    stages=("s0_import",),
 ):
     return await execute_run(
         task=SPEC,
@@ -66,7 +67,7 @@ async def _run(
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=tiers,
         cache_namespace=cache_namespace,
-        stages=("s0_import",),
+        stages=stages,
         scheduler=scheduler,
         install_signal_handlers=False,
         skip_preflight=True,
@@ -314,7 +315,7 @@ async def test_reward_is_attributed_to_the_arm_actually_used_not_just_requested(
 # -- the anti-collapse floors (PR5) -------------------------------------------
 
 
-async def _harness(graph, tmp_path, *, scheduler) -> RunHarness:
+async def _harness(graph, tmp_path, *, scheduler, stages=("s0_import",)) -> RunHarness:
     async with graph.tx() as cx:
         run_id = await q.insert_run(
             cx,
@@ -337,7 +338,7 @@ async def _harness(graph, tmp_path, *, scheduler) -> RunHarness:
         work_root=pathlib.Path(tmp_path),
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
-        stages=("s0_import",),
+        stages=stages,
         scheduler=scheduler,
     )
 
@@ -466,3 +467,73 @@ async def test_a_real_bandit_run_pushes_explore_share_above_the_floor(graph, tmp
     explore = sum(r["cost_usd"] for r in rows if r["mode"] == "explore")
     assert total > 0
     assert explore / total >= decimal.Decimal("0.20"), "explore's spend share dropped well below the 25% floor"
+
+
+# -- holdout gating and VerifyPolicy (PR6) -------------------------------------
+
+
+async def test_verify_cascade_is_none_under_static_scheduler(graph, tmp_path):
+    """The control arm: static must keep running one unrestricted cascade,
+    exactly as M1/M2 did -- a holdout stage in scope still runs for every
+    candidate, and a later-stage failure can still sink the whole result."""
+    harness = await _harness(graph, tmp_path, scheduler=None, stages=None)
+    assert harness.verify_cascade is None
+    assert harness.cascade.stages is None
+
+
+async def test_verify_cascade_is_none_when_no_verification_stage_is_in_scope(graph, tmp_path):
+    """Even under the bandit, restricting --stages to only scoring stages
+    leaves nothing to verify -- forcing a verify_cascade into existence
+    would just be a second identical evaluation of stages already run."""
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), stages=("s0_import",))
+    assert harness.verify_cascade is None
+
+
+async def test_verify_cascade_exists_under_bandit_when_holdout_is_in_scope(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), stages=None)
+    assert harness.verify_cascade is not None
+    assert harness.verify_cascade.stages == ("s3_holdout",)
+    assert harness.cascade.stages == ("s0_import", "s1_smoke", "s2_full")
+
+
+async def test_a_bandit_run_verifies_admitted_candidates_end_to_end(graph, tmp_path):
+    report = await _run(
+        graph, tmp_path, scheduler=_bandit(), max_candidates=60, stages=None, cache_namespace="verify-e2e"
+    )
+    assert report.verified_count > 0
+    assert report.verify_failures >= 0
+
+    async with graph.tx() as cx:
+        rows = await (
+            await cx.execute(
+                "SELECT payload FROM event WHERE run_id = %s AND kind = 'generated'",
+                (report.run_id,),
+            )
+        ).fetchall()
+    assert any(r["payload"].get("diversity_floor_forced") is not None for r in rows), (
+        "sanity: the generated event payload should carry the floor flags added in this PR"
+    )
+
+
+async def test_static_scheduler_never_verifies(graph, tmp_path):
+    """The control arm again, end to end this time: with no scheduler,
+    verified_count must stay 0 regardless of how many stages are in scope."""
+    report = await _run(
+        graph, tmp_path, scheduler=None, max_candidates=40, stages=None, cache_namespace="verify-static"
+    )
+    assert report.verified_count == 0
+    assert report.verify_failures == 0
+
+
+async def test_bandit_verification_spawns_fewer_subprocesses_than_running_holdout_for_everyone(graph, tmp_path):
+    """The cost argument the plan makes for gating verification at all: the
+    M2 live run spent 138 subprocesses on 37 candidates running every stage
+    for every candidate. Confirmed here on the free fake adapter instead,
+    holding candidate count and seed fixed so the two runs are comparable."""
+    gated = await _run(
+        graph, tmp_path, scheduler=_bandit(), max_candidates=80, stages=None, cache_namespace="subproc-gated"
+    )
+    ungated = await _run(
+        graph, tmp_path, scheduler=None, max_candidates=80, stages=None, cache_namespace="subproc-ungated"
+    )
+    assert gated.subprocess_count < ungated.subprocess_count

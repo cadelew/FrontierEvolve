@@ -28,7 +28,15 @@ from frontier.archive import Archive, Elite, build_grid
 from frontier.context import BestOnly, CellNeighbours, ContextRecipe
 from frontier.control.loop import Controller, EvalJob, RunConfig, RunSummary
 from frontier.control.loop import GenerateJob as ControllerJob
-from frontier.control.sched import Arm, CostTracker, DiscountedUCB, ScheduledPick, reward_for
+from frontier.control.sched import (
+    ArchiveAdmissionVerifyPolicy,
+    Arm,
+    CostTracker,
+    DiscountedUCB,
+    ScheduledPick,
+    VerifyPolicy,
+    reward_for,
+)
 from frontier.eval.cascade import Cascade, CascadeResult, MemoStore, SourceMaterializer
 from frontier.eval.key import HARNESS_VERSION, runtime_image
 from frontier.eval.local import LocalRunner
@@ -76,6 +84,8 @@ class RunReport:
     archive_admission_rate: float | None = None
     explore_floor_triggers: int = 0
     diversity_floor_triggers: int = 0
+    verified_count: int = 0
+    verify_failures: int = 0
 
     @property
     def sampler_bound(self) -> bool:
@@ -217,6 +227,7 @@ class RunHarness:
         recipe: ContextRecipe | None = None,
         seed: int = 0,
         scheduler: DiscountedUCB | None = None,
+        verify_policy: VerifyPolicy | None = None,
     ) -> None:
         self.task = task
         self.graph = graph
@@ -275,15 +286,6 @@ class RunHarness:
             allowed_tiers=allowed_tiers,
         )
         self.gate = Gate(task, SeenIndex())
-        self.cascade = Cascade(
-            task=task,
-            runner=LocalRunner(store=store, work_root=work_root / "eval", machine_class=machine_class),
-            memo=MemoStore(
-                graph, run_id=run_id, task=task, machine_class=machine_class, cache_namespace=cache_namespace
-            ),
-            materializer=SourceMaterializer(work_root / "materialized"),
-            stages=stages,
-        )
 
         self.allowed_tiers = allowed_tiers
         self.seed_source = seed_source
@@ -297,12 +299,42 @@ class RunHarness:
         # is never the objective even if it is the last one running.
         selected = [st for st in task.stages if stages is None or st.name in stages]
         scoring = [st.name for st in selected if not st.verification]
+        verification = [st.name for st in selected if st.verification]
         if not scoring:
             raise ValueError(
                 f"task {task.name!r}: the selected stages are all verification-only, "
                 "so there is nothing for the search to optimize against"
             )
         self.scoring_stage = scoring[-1]
+
+        runner = LocalRunner(store=store, work_root=work_root / "eval", machine_class=machine_class)
+        memo = MemoStore(graph, run_id=run_id, task=task, machine_class=machine_class, cache_namespace=cache_namespace)
+        materializer = SourceMaterializer(work_root / "materialized")
+        self.verify_policy = verify_policy if verify_policy is not None else ArchiveAdmissionVerifyPolicy()
+        self.verified_count = 0
+        self.verify_failures = 0
+        if scheduler is not None and verification:
+            # `Cascade.__init__`'s own docstring named this gap: "which
+            # candidates deserve held-out verification is a scheduler
+            # question, and the scheduler is M3." The main cascade now runs
+            # scoring stages only -- a later-stage failure can no longer sink
+            # `CascadeResult.ok` for a candidate whose score was already
+            # known good, which was silently possible before this (M2's live
+            # run found exactly that pattern: an 'ok' scoring evaluation and
+            # a 'failed' one on the same candidate, with no cell). Gated on
+            # `scheduler is not None` rather than applying unconditionally:
+            # `--scheduler static` must keep reproducing M1/M2's behaviour
+            # exactly, and that includes a holdout failure sinking the whole
+            # result -- changing it is new M3 policy, not a retroactive fix.
+            self.cascade = Cascade(
+                task=task, runner=runner, memo=memo, materializer=materializer, stages=tuple(scoring)
+            )
+            self.verify_cascade: Cascade | None = Cascade(
+                task=task, runner=runner, memo=memo, materializer=materializer, stages=tuple(verification)
+            )
+        else:
+            self.cascade = Cascade(task=task, runner=runner, memo=memo, materializer=materializer, stages=stages)
+            self.verify_cascade = None
 
         # build_grid reads TaskSpec.scoring_stage, which is computed over
         # *all* of a task's stages -- not the possibly-narrower `selected`
@@ -438,13 +470,14 @@ class RunHarness:
 
     async def _register_result(
         self, *, candidate_id: uuid.UUID, norm_hash: str, source: str, result: CascadeResult
-    ) -> None:
+    ) -> bool:
         """Persist a candidate's grid cell and, if it has one, admit it to the
         archive -- then, if this candidate came from a scheduled pull, feed
         the outcome back to the bandit. Shared by `seed` and `evaluate`: the
         seed is a real archive member, but it never went through `generate`,
         so it never entered `_arm_of` and the reward step below is a no-op
-        for it.
+        for it. Returns whether the candidate was admitted, which `evaluate`
+        also needs to hand to `VerifyPolicy`.
 
         Lives here rather than in `on_evaluated` because `on_evaluated` is
         synchronous: the Controller calls it inline from its completion
@@ -491,6 +524,8 @@ class RunHarness:
             self.scheduler.update(arm, reward=reward)
             async with self.graph.tx() as cx:
                 await q.set_action_reward(cx, action_id, reward)
+
+        return admitted
 
     def _explore_floor_triggered(self) -> bool:
         """True when EXPLORE has taken under 25% of spend so far. Read from
@@ -769,17 +804,49 @@ class RunHarness:
         ]
 
     async def evaluate(self, job: EvalJob) -> CascadeResult:
+        """Runs the scoring-only cascade (`self.cascade`, restricted to
+        non-verification stages whenever `verify_cascade` exists) and
+        returns *that* result -- `on_evaluated` and the Controller's own
+        bookkeeping both read it, and neither should see a result that a
+        held-out failure could sink for a candidate that scored fine.
+
+        Verification, when it runs, happens after and is a side effect
+        recorded only in `verified_count`/`verify_failures` -- not merged
+        into the returned `CascadeResult`, which stays about scoring.
+        """
         result = await self.cascade.evaluate(
             source_bytes=job.source_bytes,
             norm_hash=job.norm_hash,
             seed=job.seed,
             candidate_id=job.candidate_id,
         )
+        admitted = False
         if job.candidate_id is not None:
             source = job.source_bytes.decode("utf-8", errors="replace")
-            await self._register_result(
+            admitted = await self._register_result(
                 candidate_id=job.candidate_id, norm_hash=job.norm_hash, source=source, result=result
             )
+
+        if (
+            self.verify_cascade is not None
+            and job.candidate_id is not None
+            and self.verify_policy.should_verify(admitted=admitted, result=result)
+        ):
+            # Runs inside the same evaluator-pool slot as a second
+            # Cascade.evaluate call -- promoting verify to its own queued
+            # action belongs with claim_ready_actions (already written,
+            # still unused by this in-process controller), which needs more
+            # than one worker to matter (M4/M5).
+            verify_result = await self.verify_cascade.evaluate(
+                source_bytes=job.source_bytes,
+                norm_hash=job.norm_hash,
+                seed=job.seed,
+                candidate_id=job.candidate_id,
+            )
+            self.verified_count += 1
+            if not verify_result.ok:
+                self.verify_failures += 1
+
         return result
 
     def on_evaluated(self, job: EvalJob, result: CascadeResult) -> None:
@@ -881,6 +948,7 @@ async def execute_run(
     skip_preflight: bool = False,
     resume_run_id: uuid.UUID | None = None,
     scheduler: DiscountedUCB | None = None,
+    verify_policy: VerifyPolicy | None = None,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
     scheduler_name = "bandit" if scheduler is not None else "static"
@@ -922,6 +990,7 @@ async def execute_run(
         recipe=recipe,
         seed=config.seed,
         scheduler=scheduler,
+        verify_policy=verify_policy,
     )
 
     prefix_tokens: dict[str, int] = {}
@@ -988,6 +1057,8 @@ async def execute_run(
         archive_admission_rate=harness.archive_admission_rate,
         explore_floor_triggers=harness.explore_floor_triggers,
         diversity_floor_triggers=harness.diversity_floor_triggers,
+        verified_count=harness.verified_count,
+        verify_failures=harness.verify_failures,
     )
 
 

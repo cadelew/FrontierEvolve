@@ -33,7 +33,9 @@ import decimal
 import itertools
 import math
 import random
+from typing import Protocol
 
+from frontier.eval.cascade import CascadeResult
 from frontier.llm.routing import Mode, Tier
 
 
@@ -254,3 +256,27 @@ def build_scheduler(name: str, *, allowed_tiers: frozenset[Tier]) -> DiscountedU
         )
         return DiscountedUCB(arms)
     raise KeyError(f"unknown scheduler {name!r}; known: ['static', 'bandit']")
+
+
+class VerifyPolicy(Protocol):
+    """Whether a candidate's held-out verification stages are worth their
+    cost, once its scoring-stage outcome is known.
+
+    `Cascade.__init__`'s own docstring names this gap: "Which candidates
+    deserve held-out verification is a scheduler question, and the
+    scheduler is M3." Ranking generate-more against verify-this-one is
+    exactly the heterogeneous-actions decision the milestone's scheduler
+    exists for -- not a special case bolted onto evaluation.
+    """
+
+    def should_verify(self, *, admitted: bool, result: CascadeResult) -> bool: ...
+
+
+class ArchiveAdmissionVerifyPolicy:
+    """Verify iff the candidate entered the archive -- the same signal the
+    bandit is rewarded on, so what the scheduler values and what it pays to
+    confirm stay one decision rather than two independent thresholds that
+    could quietly disagree."""
+
+    def should_verify(self, *, admitted: bool, result: CascadeResult) -> bool:
+        return admitted
