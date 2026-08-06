@@ -689,3 +689,152 @@ async def inspired_by(cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.U
         )
     ).fetchall()
     return [r["dst_id"] for r in rows]
+
+
+async def link_action_candidate(
+    cx: psycopg.AsyncConnection[DictRow], action_id: uuid.UUID, candidate_id: uuid.UUID
+) -> None:
+    """Point a `generate` action at the candidate it produced.
+
+    The column has existed on `action` since M1's schema; nothing ever wrote
+    to it, because `complete_action` fires right after the LLM reply (so
+    cost is recorded whether or not the gate later admits it), before the
+    candidate exists. This is the second write, once the gate has admitted
+    one -- and it is what lets `recipe_attribution` walk from a candidate
+    back to the recipe that produced it.
+    """
+    await cx.execute("UPDATE action SET candidate_id = %s WHERE id = %s", (candidate_id, action_id))
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class RecipeStats:
+    """Per-recipe attribution: whether the programs a recipe produced beat
+    the programs they were patched from, and at what cost.
+
+    `mean_delta` and `improved` are both oriented positive-is-better
+    regardless of `MetricDirection` -- `recipe_attribution` flips the sign
+    for MINIMIZE tasks so a caller never has to re-derive which direction is
+    good for this particular metric.
+    """
+
+    recipe: str
+    children: int
+    improved: int
+    mean_delta: float
+    cost_usd: decimal.Decimal
+    duplicates: int
+
+    @property
+    def improvement_rate(self) -> float:
+        return self.improved / self.children if self.children else 0.0
+
+    @property
+    def improvement_per_dollar(self) -> float:
+        """The plan's primary metric: improvements bought per dollar spent
+        attempting them, in either mode or duplicate work."""
+        return self.improved / float(self.cost_usd) if self.cost_usd else 0.0
+
+
+async def recipe_attribution(
+    cx: psycopg.AsyncConnection[DictRow],
+    *,
+    run_id: uuid.UUID | None = None,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection = MetricDirection.MAXIMIZE,
+) -> list[RecipeStats]:
+    """The measurement M2 exists to make possible: which context recipe
+    actually produced improvements, and at what cost.
+
+    Three passes over `action`, joined differently each time, because they
+    answer different questions that do not share a `GROUP BY`: total spend
+    per recipe (every `generate` action, whether or not it was admitted),
+    duplicate rejections per recipe (via the harness's own per-run `seq`,
+    the only thing that links a `gate_rejected` event back to the action
+    that produced the rejected proposal), and improvement per recipe (the
+    graph traversal this whole milestone is for: candidate -> its
+    `derived_from` parent -> both parties' `evaluated_by` evaluations).
+    Aggregated in Python rather than a fourth SQL layer over the first
+    three, matching `sampling_stats`'s style elsewhere in this module.
+
+    Scoped to one run when `run_id` is given, or across every run of
+    `task_name` otherwise -- attribution is only informative compared
+    across recipes, and a single run only ever exercises one.
+    """
+    scope = "AND a.run_id = %(run_id)s" if run_id is not None else ""
+    params: dict[str, Any] = {"task_name": task_name, "metric": metric, "stage": stage}
+    if run_id is not None:
+        params["run_id"] = run_id
+
+    cost_rows = await (
+        await cx.execute(
+            f"""
+            SELECT a.context_recipe AS recipe, sum(a.cost_usd) AS cost_usd
+              FROM action a
+              JOIN run r ON r.id = a.run_id
+             WHERE a.kind = 'generate' AND a.context_recipe IS NOT NULL AND r.task_name = %(task_name)s {scope}
+             GROUP BY a.context_recipe
+            """,
+            params,
+        )
+    ).fetchall()
+
+    rejection_rows = await (
+        await cx.execute(
+            f"""
+            SELECT a.context_recipe AS recipe, count(*) AS n
+              FROM event e
+              JOIN action a ON a.run_id = e.run_id AND a.seq = (e.payload ->> 'seq')::bigint
+              JOIN run r ON r.id = a.run_id
+             WHERE e.kind = 'gate_rejected'
+               AND e.payload ->> 'reason' IN ('duplicate_exact', 'duplicate_normalized')
+               AND a.context_recipe IS NOT NULL AND r.task_name = %(task_name)s {scope}
+             GROUP BY a.context_recipe
+            """,
+            params,
+        )
+    ).fetchall()
+
+    child_rows = await (
+        await cx.execute(
+            f"""
+            SELECT a.context_recipe AS recipe,
+                   (ce.metrics -> %(metric)s ->> 'mean')::float8 AS child_score,
+                   (pe.metrics -> %(metric)s ->> 'mean')::float8 AS parent_score
+              FROM action a
+              JOIN run r ON r.id = a.run_id
+              JOIN candidate c ON c.id = a.candidate_id
+              JOIN edge df ON df.src_id = c.id AND df.kind = 'derived_from'
+              JOIN edge cev ON cev.src_id = c.id AND cev.kind = 'evaluated_by'
+              JOIN evaluation ce ON ce.id = cev.dst_id AND ce.task_name = %(task_name)s AND ce.stage = %(stage)s
+              JOIN edge pev ON pev.src_id = df.dst_id AND pev.kind = 'evaluated_by'
+              JOIN evaluation pe ON pe.id = pev.dst_id AND pe.task_name = %(task_name)s AND pe.stage = %(stage)s
+             WHERE a.kind = 'generate' AND a.context_recipe IS NOT NULL AND r.task_name = %(task_name)s {scope}
+               AND ce.metrics ? %(metric)s AND pe.metrics ? %(metric)s
+            """,
+            params,
+        )
+    ).fetchall()
+
+    costs: dict[str, decimal.Decimal] = {r["recipe"]: r["cost_usd"] for r in cost_rows}
+    duplicates: dict[str, int] = {r["recipe"]: r["n"] for r in rejection_rows}
+    by_recipe: dict[str, list[float]] = {}
+    for r in child_rows:
+        delta = r["child_score"] - r["parent_score"]
+        if direction is MetricDirection.MINIMIZE:
+            delta = -delta
+        by_recipe.setdefault(r["recipe"], []).append(delta)
+
+    names = set(costs) | set(duplicates) | set(by_recipe)
+    return [
+        RecipeStats(
+            recipe=name,
+            children=len(by_recipe.get(name, [])),
+            improved=sum(1 for d in by_recipe.get(name, []) if d > 0),
+            mean_delta=statistics.fmean(by_recipe[name]) if by_recipe.get(name) else 0.0,
+            cost_usd=costs.get(name, decimal.Decimal(0)),
+            duplicates=duplicates.get(name, 0),
+        )
+        for name in sorted(names)
+    ]

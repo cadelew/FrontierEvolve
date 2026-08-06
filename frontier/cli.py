@@ -180,8 +180,57 @@ def _print_report(report: RunReport, *, assert_m1: bool) -> None:
             print(f"  [{'PASS' if ok else 'FAIL'}] {name:<36} {detail}")
 
 
+async def _report(args: argparse.Namespace) -> int:
+    if not args.recipes:
+        raise SystemExit("frontier report needs a report type, e.g. --recipes")
+
+    from bench.registry import resolve
+    from frontier.graph import queries as q
+    from frontier.graph.store import GraphStore, default_dsn
+    from frontier.tasks import load_spec
+
+    task = load_spec(resolve(args.task))
+    metric = task.metrics[0].name
+    run_id = uuid.UUID(args.run_id) if args.run_id else None
+
+    graph = await GraphStore.connect(args.dsn or default_dsn())
+    try:
+        async with graph.tx() as cx:
+            stats = await q.recipe_attribution(
+                cx,
+                run_id=run_id,
+                task_name=task.name,
+                metric=metric,
+                stage=task.scoring_stage,
+                direction=task.metric_direction(metric),
+            )
+    finally:
+        await graph.close()
+
+    _print_recipe_stats(stats)
+    return 0
+
+
+def _print_recipe_stats(stats: list[Any]) -> None:
+    if not stats:
+        print("no recipe-attributed actions recorded for this task yet")
+        return
+    print(
+        f"{'recipe':<18}{'children':>9}{'improved':>9}{'rate':>8}{'mean_delta':>12}{'cost_usd':>10}{'dup':>6}{'imp/$':>9}"
+    )
+    for s in sorted(stats, key=lambda s: -s.improvement_per_dollar):
+        print(
+            f"{s.recipe:<18}{s.children:>9}{s.improved:>9}{s.improvement_rate:>7.1%}"
+            f"{s.mean_delta:>12.4f}{float(s.cost_usd):>10.4f}{s.duplicates:>6}{s.improvement_per_dollar:>9.2f}"
+        )
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     return asyncio.run(_run(args))
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    return asyncio.run(_report(args))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -231,6 +280,16 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--effort", default="medium")
     run.add_argument("--assert-m1", action="store_true", help="exit non-zero if a milestone criterion fails")
     run.set_defaults(func=_cmd_run)
+
+    report = sub.add_parser("report", help="attribution reports over recorded runs")
+    report.add_argument("--task", default="circle_packing")
+    report.add_argument(
+        "--run-id", default=None, metavar="RUN_ID", help="scope to one run; default: every run of --task"
+    )
+    report.add_argument(
+        "--recipes", action="store_true", help="recipe_attribution stats -- which context recipe wins, at what cost"
+    )
+    report.set_defaults(func=_cmd_report)
 
     return parser
 

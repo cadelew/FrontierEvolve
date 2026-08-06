@@ -505,6 +505,10 @@ class RunHarness:
                 source_hash=storage.source_hash,
                 patch_hash=storage.patch_hash,
             )
+            # Points the action back at what it produced -- recipe_attribution
+            # walks this to find which recipe (recorded on the action, not the
+            # candidate) is responsible for a given child.
+            await q.link_action_candidate(cx, action_id, candidate_id)
             if parent_id is not None:
                 # Lineage. The DAG trigger enforces generation ordering here,
                 # which is what makes a cycle impossible by construction.

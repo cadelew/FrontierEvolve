@@ -433,6 +433,66 @@ async def test_a_run_with_top_k_records_the_recipe_and_shows_multiple_programs(g
     assert shown_per_candidate is not None and shown_per_candidate["n"] >= 1
 
 
+async def test_a_real_run_can_be_attributed_back_to_its_recipe(graph, tmp_path):
+    """The exit criterion, exercised end-to-end: a real run's admitted
+    candidates must be traceable back to the recipe that produced them, which
+    depends on `link_action_candidate` actually being called -- the `action`
+    table has carried a `candidate_id` column since M1's schema, but nothing
+    ever wrote to it until this milestone's attribution query needed it."""
+    import pathlib
+
+    from frontier.context import TopK
+    from frontier.control.loop import RunConfig
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Tier
+    from frontier.run import execute_run, seed_program
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=3),
+        config=RunConfig(
+            max_candidates=25,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        cache_namespace="attribution",
+        stages=("s0_import",),
+        recipe=TopK(k=3),
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+
+    async with graph.tx() as cx:
+        linked = await (
+            await cx.execute(
+                "SELECT count(*) AS n FROM action WHERE run_id = %s AND kind = 'generate' AND candidate_id IS NOT NULL",
+                (report.run_id,),
+            )
+        ).fetchone()
+        stats = await q.recipe_attribution(
+            cx,
+            run_id=report.run_id,
+            task_name=SPEC.name,
+            metric=SPEC.metrics[0].name,
+            stage="s0_import",
+            direction=SPEC.metric_direction(SPEC.metrics[0].name),
+        )
+
+    assert linked["n"] > 0, "action.candidate_id was never populated by a real run"
+
+    by_recipe = {s.recipe: s for s in stats}
+    assert "top_k" in by_recipe
+    assert by_recipe["top_k"].children > 0
+    assert by_recipe["top_k"].cost_usd > 0
+
+
 async def test_an_empty_archive_falls_back_to_the_seed_with_no_parent(graph, tmp_path):
     """The very first `generate()` call runs before `seed()`'s own result has
     necessarily produced a usable cell in every edge case; a recipe on an

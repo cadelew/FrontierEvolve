@@ -639,3 +639,194 @@ async def test_inspired_by_is_empty_for_a_candidate_with_no_recorded_context(gra
         )
         shown_ids = await q.inspired_by(cx, candidate_id)
     assert shown_ids == []
+
+
+# -- recipe_attribution (M2) -------------------------------------------------
+
+
+_seq_counter = iter(range(1_000_000, 2_000_000))
+
+
+async def _child_of(graph, run_id, *, recipe, parent_score, child_score, cost_usd=decimal.Decimal("0.01")) -> uuid.UUID:
+    """A parent/child pair linked by `derived_from`, both evaluated, with the
+    child produced by a `generate` action carrying `recipe` and `cost_usd`."""
+    async with graph.tx() as cx:
+        parent = await q.insert_candidate(
+            cx,
+            run_id=run_id,
+            generation=0,
+            exact_hash=f"sha256:{uuid.uuid4().hex}",
+            norm_hash=f"ast1:{uuid.uuid4().hex}",
+            source_hash=f"sha256:{uuid.uuid4().hex}",
+        )
+        parent_inputs = _key_inputs(norm_hash=f"ast1:{uuid.uuid4().hex}")
+        parent_eval, _ = await q.upsert_evaluation(
+            cx,
+            key=cache_key(parent_inputs),
+            inputs=parent_inputs,
+            run_id=run_id,
+            result=_ok_result(metrics=(Metric(name="total_radius", mean=parent_score, variance=0.0, n=1),)),
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=parent,
+            dst_type="evaluation",
+            dst_id=parent_eval,
+        )
+
+        child = await q.insert_candidate(
+            cx,
+            run_id=run_id,
+            generation=1,
+            exact_hash=f"sha256:{uuid.uuid4().hex}",
+            norm_hash=f"ast1:{uuid.uuid4().hex}",
+            source_hash=f"sha256:{uuid.uuid4().hex}",
+        )
+        child_inputs = _key_inputs(norm_hash=f"ast1:{uuid.uuid4().hex}")
+        child_eval, _ = await q.upsert_evaluation(
+            cx,
+            key=cache_key(child_inputs),
+            inputs=child_inputs,
+            run_id=run_id,
+            result=_ok_result(metrics=(Metric(name="total_radius", mean=child_score, variance=0.0, n=1),)),
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=child,
+            dst_type="evaluation",
+            dst_id=child_eval,
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="derived_from",
+            src_type="candidate",
+            src_id=child,
+            dst_type="candidate",
+            dst_id=parent,
+        )
+
+        action_id = await q.insert_action(
+            cx, run_id=run_id, seq=next(_seq_counter), kind="generate", context_recipe=recipe
+        )
+        await q.complete_action(cx, action_id, cost_usd=cost_usd)
+        await q.link_action_candidate(cx, action_id, child)
+    return child
+
+
+async def _duplicate_rejection(graph, run_id, *, recipe, cost_usd=decimal.Decimal("0.01")) -> None:
+    """A `generate` action that spent money but whose proposal the gate
+    rejected as a duplicate -- linked to the rejection only by the shared
+    per-run `seq`, since a rejected proposal never produces a candidate."""
+    async with graph.tx() as cx:
+        seq = next(_seq_counter)
+        action_id = await q.insert_action(cx, run_id=run_id, seq=seq, kind="generate", context_recipe=recipe)
+        await q.complete_action(cx, action_id, cost_usd=cost_usd)
+        await q.append_event(cx, run_id, "gate_rejected", {"seq": seq, "reason": "duplicate_normalized"})
+
+
+async def test_recipe_attribution_counts_improvement_and_cost_per_recipe(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _child_of(graph, run_id, recipe="top_k", parent_score=1.0, child_score=2.0, cost_usd=decimal.Decimal("0.03"))
+    await _child_of(graph, run_id, recipe="top_k", parent_score=1.0, child_score=0.5, cost_usd=decimal.Decimal("0.02"))
+    await _child_of(
+        graph, run_id, recipe="best_only", parent_score=1.0, child_score=1.5, cost_usd=decimal.Decimal("0.05")
+    )
+
+    async with graph.tx() as cx:
+        stats = await q.recipe_attribution(
+            cx,
+            run_id=run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+
+    by_recipe = {s.recipe: s for s in stats}
+    assert by_recipe["top_k"].children == 2
+    assert by_recipe["top_k"].improved == 1
+    assert by_recipe["top_k"].cost_usd == decimal.Decimal("0.05")
+    assert by_recipe["top_k"].improvement_rate == pytest.approx(0.5)
+    assert by_recipe["best_only"].children == 1
+    assert by_recipe["best_only"].improved == 1
+    assert by_recipe["best_only"].mean_delta == pytest.approx(0.5)
+
+
+async def test_recipe_attribution_honours_minimize_direction(graph):
+    """A child that *lowered* the metric is an improvement under MINIMIZE --
+    delta must flip sign so `improved`/`mean_delta` stay positive-is-better."""
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _child_of(graph, run_id, recipe="near_miss", parent_score=5.0, child_score=2.0)
+
+    async with graph.tx() as cx:
+        stats = await q.recipe_attribution(
+            cx,
+            run_id=run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MINIMIZE,
+        )
+
+    assert len(stats) == 1
+    assert stats[0].improved == 1
+    assert stats[0].mean_delta == pytest.approx(3.0)
+
+
+async def test_recipe_attribution_counts_duplicate_rejections(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _duplicate_rejection(graph, run_id, recipe="cell_neighbours")
+    await _duplicate_rejection(graph, run_id, recipe="cell_neighbours")
+    await _child_of(graph, run_id, recipe="cell_neighbours", parent_score=1.0, child_score=1.1)
+
+    async with graph.tx() as cx:
+        stats = await q.recipe_attribution(
+            cx,
+            run_id=run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+
+    assert len(stats) == 1
+    assert stats[0].duplicates == 2
+    assert stats[0].children == 1
+
+
+async def test_recipe_attribution_scoped_to_run_when_given(graph):
+    from frontier.types import MetricDirection
+
+    run_a = await _make_run(graph)
+    run_b = await _make_run(graph)
+    await _child_of(graph, run_a, recipe="top_k", parent_score=1.0, child_score=2.0)
+    await _child_of(graph, run_b, recipe="top_k", parent_score=1.0, child_score=2.0)
+
+    async with graph.tx() as cx:
+        scoped = await q.recipe_attribution(
+            cx,
+            run_id=run_a,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+        unscoped = await q.recipe_attribution(
+            cx, task_name="circle_packing", metric="total_radius", stage="s2_full", direction=MetricDirection.MAXIMIZE
+        )
+
+    assert scoped[0].children == 1
+    assert unscoped[0].children == 2, "omitting run_id must aggregate across every run of the task"
