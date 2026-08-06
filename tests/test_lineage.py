@@ -363,3 +363,207 @@ async def test_restricting_stages_still_refuses_to_score_on_a_verification_stage
             install_signal_handlers=False,
             skip_preflight=True,
         )
+
+
+# -- M2: archive-driven context recipes -------------------------------------
+
+
+async def test_a_run_with_top_k_records_the_recipe_and_shows_multiple_programs(graph, tmp_path):
+    """`context_recipe` lands on the action row, `parent_candidate_id` is
+    finally populated (an M1 gap -- the kwarg existed and was never passed),
+    and a recipe that shows k>1 programs writes that many `inspired_by`
+    edges for at least one candidate rather than always exactly one."""
+    import pathlib
+
+    from frontier.context import TopK
+    from frontier.control.loop import RunConfig
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Tier
+    from frontier.run import execute_run, seed_program
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=1),
+        config=RunConfig(
+            max_candidates=25,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        cache_namespace="topk",
+        stages=("s0_import",),
+        recipe=TopK(k=3),
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+
+    assert report.recipe == "top_k"
+    assert report.archive_size >= 1
+
+    async with graph.tx() as cx:
+        recipes = await (
+            await cx.execute(
+                "SELECT DISTINCT context_recipe FROM action WHERE run_id = %s AND kind = 'generate'",
+                (report.run_id,),
+            )
+        ).fetchall()
+        with_parent = await (
+            await cx.execute(
+                "SELECT count(*) AS n FROM action WHERE run_id = %s AND parent_candidate_id IS NOT NULL",
+                (report.run_id,),
+            )
+        ).fetchone()
+        shown_per_candidate = await (
+            await cx.execute(
+                "SELECT src_id, count(*) AS n FROM edge WHERE run_id = %s AND kind = 'inspired_by' "
+                "GROUP BY src_id ORDER BY n DESC LIMIT 1",
+                (report.run_id,),
+            )
+        ).fetchone()
+
+    named = {r["context_recipe"] for r in recipes}
+    assert "top_k" in named, f"recipe was never recorded on an action, got {named!r}"
+    assert with_parent["n"] > 0, "parent_candidate_id was never recorded"
+    assert shown_per_candidate is not None and shown_per_candidate["n"] >= 1
+
+
+async def test_an_empty_archive_falls_back_to_the_seed_with_no_parent(graph, tmp_path):
+    """The very first `generate()` call runs before `seed()`'s own result has
+    necessarily produced a usable cell in every edge case; a recipe on an
+    empty archive returns `None`, and the harness must still make progress
+    rather than stalling. Exercised directly against `RunHarness` so the
+    fallback path is tested even when the seed's own descriptors happen to
+    populate the archive immediately in the ordinary run path above."""
+    import pathlib
+
+    import frontier.run as run_module
+    from frontier.archive import Archive
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Mode, Tier
+    from frontier.run import RunHarness, seed_program
+
+    class _NeverSelects:
+        name = "never_selects"
+
+        def select(self, archive, *, mode, rng):
+            return None
+
+    # Created before the harness: MemoStore captures `run_id` at construction
+    # time, so the harness must be built against a run row that already
+    # exists rather than one inserted afterwards.
+    async with graph.tx() as cx:
+        run_id = await q.insert_run(
+            cx,
+            task_name=SPEC.name,
+            config={},
+            runtime_image="local:test",
+            machine_class="fake",
+            harness_version=HARNESS_VERSION,
+            normalizer_version=NORMALIZER_VERSION,
+            cache_namespace="",
+            seed=0,
+            budget_usd=decimal.Decimal("1"),
+        )
+
+    harness = RunHarness(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=0),
+        run_id=run_id,
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import",),
+        recipe=_NeverSelects(),
+    )
+    assert isinstance(harness.archive, Archive)  # sanity: the archive exists even though it will stay empty
+
+    jobs = await harness.generate(run_module.ControllerJob(payload=Mode.REFINE))
+
+    async with graph.tx() as cx:
+        action = await (
+            await cx.execute(
+                "SELECT parent_candidate_id, context_recipe FROM action WHERE run_id = %s ORDER BY seq DESC LIMIT 1",
+                (harness.run_id,),
+            )
+        ).fetchone()
+
+    assert jobs, "the run must still make progress with an empty archive"
+    assert action["parent_candidate_id"] is None
+    assert action["context_recipe"] == "seed_fallback"
+
+
+async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_best(graph, tmp_path):
+    """M2 changed `on_evaluated`'s feedback from the archive's running best to
+    the specific candidate just evaluated -- meaningful once a recipe shows
+    more than the single best program, since "the best just improved" and
+    "the program you tried scored X" stop being the same fact."""
+    import pathlib
+
+    from frontier.control.loop import EvalJob
+    from frontier.eval.cascade import CascadeResult
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Tier
+    from frontier.normalize import program_hashes
+    from frontier.run import RunHarness, seed_program
+
+    async with graph.tx() as cx:
+        run_id = await q.insert_run(
+            cx,
+            task_name=SPEC.name,
+            config={},
+            runtime_image="local:test",
+            machine_class="fake",
+            harness_version=HARNESS_VERSION,
+            normalizer_version=NORMALIZER_VERSION,
+            cache_namespace="",
+            seed=0,
+            budget_usd=decimal.Decimal("1"),
+        )
+
+    harness = RunHarness(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=0),
+        run_id=run_id,
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import",),
+    )
+    await harness.seed()
+    assert harness.best_score is not None
+    running_best = harness.best_score
+
+    worse = BASE.replace("r = 0.5", "r = 0.01")
+    exact, norm = program_hashes(worse.encode())
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx,
+            run_id=harness.run_id,
+            generation=1,
+            exact_hash=exact,
+            norm_hash=norm,
+            status="seed",
+            source_hash=harness.store.put_text(worse),
+        )
+    result: CascadeResult = await harness.evaluate(
+        EvalJob(candidate_id=candidate_id, source_bytes=worse.encode(), norm_hash=norm, seed=0)
+    )
+    harness.on_evaluated(
+        EvalJob(candidate_id=candidate_id, source_bytes=worse.encode(), norm_hash=norm, seed=0), result
+    )
+
+    assert harness.best_score == running_best, "a worse candidate must not become the running best"
+    assert harness.last_feedback is not None
+    assert harness.last_feedback.score != running_best, (
+        "feedback must report this candidate's own score, not the archive's running best"
+    )

@@ -185,14 +185,15 @@ async def insert_action(
     priority: float = 0.0,
     parent_candidate_id: uuid.UUID | None = None,
     propensity: float | None = None,
+    context_recipe: str | None = None,
 ) -> uuid.UUID:
     action_id = uuid.uuid4()
     await cx.execute(
         """
         INSERT INTO action (id, run_id, seq, kind, status, mode, tier, model, priority,
-                            parent_candidate_id, propensity)
+                            parent_candidate_id, propensity, context_recipe)
         VALUES (%(id)s, %(run_id)s, %(seq)s, %(kind)s, %(status)s, %(mode)s, %(tier)s, %(model)s,
-                %(priority)s, %(parent_candidate_id)s, %(propensity)s)
+                %(priority)s, %(parent_candidate_id)s, %(propensity)s, %(context_recipe)s)
         """,
         {
             "id": action_id,
@@ -206,6 +207,7 @@ async def insert_action(
             "priority": priority,
             "parent_candidate_id": parent_candidate_id,
             "propensity": propensity,
+            "context_recipe": context_recipe,
         },
     )
     return action_id

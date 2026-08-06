@@ -73,6 +73,7 @@ def _build_adapter(args: argparse.Namespace) -> Any:
 
 async def _run(args: argparse.Namespace) -> int:
     from bench.registry import resolve
+    from frontier.context import build_recipe
     from frontier.control.loop import RunConfig
     from frontier.graph.store import GraphStore, default_dsn
     from frontier.run import execute_run, seed_program
@@ -81,6 +82,7 @@ async def _run(args: argparse.Namespace) -> int:
 
     task = load_spec(resolve(args.task))
     tiers = frozenset(_TIER_NAMES[name] for name in args.tiers)
+    recipe = build_recipe(args.recipe)
 
     config = RunConfig(
         task_ref=args.task,
@@ -109,6 +111,7 @@ async def _run(args: argparse.Namespace) -> int:
             allowed_tiers=tiers,
             cache_namespace=args.cache_namespace,
             stages=tuple(args.stages) if args.stages else None,
+            recipe=recipe,
             skip_preflight=args.adapter != "anthropic",
         )
     finally:
@@ -134,6 +137,10 @@ def _print_report(report: RunReport, *, assert_m1: bool) -> None:
     print(f"memo hits    {report.cache_hits}")
     if report.best_score is not None:
         print(f"best score   {report.best_score:.6g} at {report.best_stage}")
+    if report.archive_size:
+        print(
+            f"archive      {report.archive_size} cells occupied ({report.archive_occupancy:.1%}), recipe={report.recipe}"
+        )
     if report.prefix_tokens:
         print()
         print("cacheable prefix:")
@@ -203,6 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--cassette", default=None)
     run.add_argument("--cache-namespace", default="")
     run.add_argument("--stages", nargs="*", default=None)
+    run.add_argument(
+        "--recipe",
+        default="best_only",
+        choices=["best_only", "top_k", "cell_neighbours", "near_miss"],
+        help="which context recipe selects what a Generator sees. Defaults to best_only, which is M1's behaviour.",
+    )
     run.add_argument("--work-root", default=None)
     run.add_argument("--max-tokens", type=int, default=2048)
     run.add_argument("--effort", default="medium")

@@ -1,12 +1,13 @@
 """Wiring: the pieces assembled into an actual run.
 
 Everything here is plumbing between components that are tested on their own.
-The only judgement it makes is the M1 parent-selection policy, which is
-deliberately the simplest thing that works -- best-so-far, with a round-robin
-over modes for cold start. MAP-Elites and islands are M2; a scheduler that
-ranks heterogeneous actions by expected value per dollar is M3. Putting a
-placeholder here rather than a half-bandit keeps the seam honest about what
-has and has not been built.
+Through M1 the only judgement it made was parent selection, and that judgement
+was the simplest thing that works: best-so-far, with a round-robin over modes
+for cold start. M2 replaces "best-so-far" with an archive and a pluggable
+`ContextRecipe` (`frontier.context`) -- selecting *which* programs a Generator
+sees is now a real decision, delegated rather than hardcoded here. Mode
+selection is still round-robin; a scheduler that ranks heterogeneous actions
+by expected value per dollar is M3.
 """
 
 from __future__ import annotations
@@ -15,11 +16,14 @@ import dataclasses
 import decimal
 import itertools
 import pathlib
+import random
 import uuid
 from typing import Any
 
 from frontier.agents.gate import Gate, SeenIndex
 from frontier.agents.generator import GenerateJob, Generator
+from frontier.archive import Archive, Elite, build_grid
+from frontier.context import BestOnly, ContextRecipe
 from frontier.control.loop import Controller, EvalJob, RunConfig, RunSummary
 from frontier.control.loop import GenerateJob as ControllerJob
 from frontier.eval.cascade import Cascade, CascadeResult, MemoStore, SourceMaterializer
@@ -55,6 +59,9 @@ class RunReport:
     prefix_tokens: dict[str, int]
     sampling: q.SamplingStats | None = None
     mean_eval_s: float = 0.0
+    archive_size: int = 0
+    archive_occupancy: float = 0.0
+    recipe: str = ""
 
     @property
     def sampler_bound(self) -> bool:
@@ -168,11 +175,18 @@ class RunHarness:
         cache_namespace: str = "",
         machine_class: str = "local-dev",
         stages: tuple[str, ...] | None = None,
+        recipe: ContextRecipe | None = None,
+        seed: int = 0,
     ) -> None:
         self.task = task
         self.graph = graph
         self.run_id = run_id
         self.store = store
+
+        # Defaults to BestOnly, which is exactly M1's best-so-far behaviour --
+        # a task or run that never opts into a recipe sees no change.
+        self.recipe = recipe if recipe is not None else BestOnly()
+        self._rng = random.Random(seed)
 
         contract_path = task.evaluator_path.parent / "contract.md"
         contract = contract_path.read_text() if contract_path.exists() else task.description
@@ -200,16 +214,9 @@ class RunHarness:
 
         self.allowed_tiers = allowed_tiers
         self.seed_source = seed_source
-        self.best_source = seed_source
-        self.best_score: float | None = None
-        self.best_stage: str | None = None
         self.last_feedback: EvalFeedback | None = None
-        self.candidates: dict[str, uuid.UUID] = {}
         self.patch_depths: dict[uuid.UUID, int] = {}
-        # The seed program has no candidate row, so the first generation is
-        # necessarily a snapshot with no parent.
-        self.best_candidate_id: uuid.UUID | None = None
-        self.best_patch_depth: int = 0
+        self.generations: dict[uuid.UUID, int] = {}
         self._modes = itertools.cycle(_COLD_START_MODES)
         self._seq = itertools.count()
         # The deepest stage the search may select on. When the caller
@@ -224,15 +231,38 @@ class RunHarness:
             )
         self.scoring_stage = scoring[-1]
 
+        # build_grid reads TaskSpec.scoring_stage, which is computed over
+        # *all* of a task's stages -- not the possibly-narrower `selected`
+        # above. Passing a task view restricted the same way keeps the two
+        # scoring-stage computations from disagreeing when a run restricts
+        # stages: without this, Grid could read a descriptor's value from a
+        # stage this run never runs.
+        self.grid = build_grid(dataclasses.replace(task, stages=tuple(selected)))
+        self.archive = Archive(self.grid, task.metric_direction(task.metrics[0].name))
+
+    @property
+    def best_score(self) -> float | None:
+        best = self.archive.best()
+        return best.score if best is not None else None
+
+    @property
+    def best_stage(self) -> str | None:
+        """The scoring stage, once the archive holds anything -- every
+        archive member's score was necessarily read from this stage, since
+        that is the only stage `Grid` reads descriptor values from."""
+        return self.scoring_stage if self.archive.best() is not None else None
+
     async def seed(self) -> None:
         """Record and score the starting program.
 
         Two things depend on this. Lineage needs a root -- without a candidate
         row for the seed, the first generation has nothing to derive from and
-        the ancestry graph never starts. And `best_score` needs a real
-        baseline: starting from None means the first candidate evaluated
+        the ancestry graph never starts. And the archive needs a real
+        baseline: an empty archive means the first candidate evaluated
         becomes "best" regardless of whether it is worse than the program it
-        was derived from, which is not a search.
+        was derived from, which is not a search. The seed is a legitimate
+        archive member in its own right, not a special case -- it goes
+        through the same registration path as every later candidate.
         """
         exact_hash, norm_hash = program_hashes(self.seed_source.encode("utf-8"), mode=self.task.normalization)
         async with self.graph.tx() as cx:
@@ -246,9 +276,8 @@ class RunHarness:
                 source_hash=self.store.put_text(self.seed_source),
             )
         self.gate.seen.add(exact_hash, norm_hash)
-        self.candidates[norm_hash] = candidate_id
         self.patch_depths[candidate_id] = 0
-        self.best_candidate_id = candidate_id
+        self.generations[candidate_id] = 0
 
         result = await self.cascade.evaluate(
             source_bytes=self.seed_source.encode("utf-8"),
@@ -256,11 +285,46 @@ class RunHarness:
             seed=0,
             candidate_id=candidate_id,
         )
-        if result.ok:
-            metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
-            if metric is not None:
-                self.best_score = metric.mean
-                self.best_stage = self.scoring_stage
+        await self._register_result(
+            candidate_id=candidate_id, norm_hash=norm_hash, source=self.seed_source, result=result
+        )
+
+    async def _register_result(
+        self, *, candidate_id: uuid.UUID, norm_hash: str, source: str, result: CascadeResult
+    ) -> None:
+        """Persist a candidate's grid cell and, if it has one, admit it to the
+        archive. Shared by `seed` and `evaluate` -- the seed candidate is a
+        real archive member, not bootstrap state held outside it.
+
+        Lives here rather than in `on_evaluated` because `on_evaluated` is
+        synchronous: the Controller calls it inline from its completion
+        handler, so it cannot reach the database. `evaluate` is already async
+        and already holds both the result and the candidate id.
+        """
+        if not result.ok:
+            return
+        cell = self.grid.cell_for(result)
+        if cell is None:
+            return
+        metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
+        if metric is None:
+            return
+
+        values = self.grid.values_for(result) or {}
+        async with self.graph.tx() as cx:
+            await q.set_candidate_features(cx, candidate_id, {"cell": list(cell), "descriptors": values})
+
+        self.archive.consider(
+            Elite(
+                candidate_id=candidate_id,
+                norm_hash=norm_hash,
+                source=source,
+                score=metric.mean,
+                cell=cell,
+                generation=self.generations.get(candidate_id, 0),
+                patch_depth=self.patch_depths.get(candidate_id, 0),
+            )
+        )
 
     # -- controller callbacks ------------------------------------------------
 
@@ -269,15 +333,33 @@ class RunHarness:
 
     async def generate(self, controller_job: ControllerJob) -> list[EvalJob]:
         mode: Mode = controller_job.payload
-        # Captured before the await: `best_*` moves as other candidates land,
-        # and the lineage has to name the program this reply was actually
-        # shown, not whichever one happens to be best when it returns.
-        parent_source = self.best_source
-        parent_id = self.best_candidate_id
-        parent_depth = self.best_patch_depth
-        parent = Parent(source=parent_source, score=self.best_score, label="current best program")
-        shown = (parent_id,) if parent_id is not None else ()
-        job = GenerateJob(parent_ids=shown, parents=(parent,), mode=mode, feedback=self.last_feedback)
+
+        # Captured before the await: the archive moves as other candidates
+        # land, and the lineage has to name the programs this reply was
+        # actually shown, not whichever happen to be in the archive when it
+        # returns.
+        selection = self.recipe.select(self.archive, mode=mode, rng=self._rng)
+        if selection is not None:
+            parent_source = selection.base.source
+            parent_id: uuid.UUID | None = selection.base.candidate_id
+            parent_depth = selection.base.patch_depth
+            parents = selection.to_parents()
+            shown = selection.parent_ids
+            recipe_name = selection.recipe
+        else:
+            # The archive has nothing yet -- the seed candidate failed to
+            # evaluate, or its result was missing a declared descriptor.
+            # Fall back to the seed program with no context, so a run can
+            # still make progress rather than stalling forever with every
+            # recipe returning None.
+            parent_source = self.seed_source
+            parent_id = None
+            parent_depth = 0
+            parents = (Parent(source=parent_source, score=None, label="program to edit"),)
+            shown = ()
+            recipe_name = "seed_fallback"
+
+        job = GenerateJob(parent_ids=shown, parents=parents, mode=mode, feedback=self.last_feedback)
 
         outcome = await self.generator.generate(job)
         seq = next(self._seq)
@@ -292,6 +374,8 @@ class RunHarness:
                 tier=outcome.tier.value,
                 model=TIER_MODELS[outcome.tier],
                 status="running",
+                parent_candidate_id=parent_id,
+                context_recipe=recipe_name,
             )
             if not outcome.ok:
                 await q.complete_action(
@@ -383,10 +467,10 @@ class RunHarness:
                     dst_type="candidate",
                     dst_id=parent_id,
                 )
-            # Which programs were shown in the prompt that produced this. M2's
-            # whole claim -- that context selection is learnable -- rests on
-            # having these from the first run rather than from whenever
-            # someone remembers to start collecting them.
+            # Which programs were shown in the prompt that produced this --
+            # every one `selection` named, base and context alike, since
+            # `shown` (== outcome.shown_candidate_ids, set verbatim by the
+            # Generator) came from `selection.parent_ids` above.
             for shown_id in outcome.shown_candidate_ids:
                 await q.add_edge(
                     cx,
@@ -399,8 +483,8 @@ class RunHarness:
                     payload={"mode": mode.value, "tier": outcome.tier.value},
                 )
 
-        self.candidates[verdict.norm_hash] = candidate_id
         self.patch_depths[candidate_id] = storage.patch_depth
+        self.generations[candidate_id] = generation
 
         return [
             EvalJob(
@@ -412,28 +496,37 @@ class RunHarness:
         ]
 
     async def evaluate(self, job: EvalJob) -> CascadeResult:
-        return await self.cascade.evaluate(
+        result = await self.cascade.evaluate(
             source_bytes=job.source_bytes,
             norm_hash=job.norm_hash,
             seed=job.seed,
             candidate_id=job.candidate_id,
         )
+        if job.candidate_id is not None:
+            source = job.source_bytes.decode("utf-8", errors="replace")
+            await self._register_result(
+                candidate_id=job.candidate_id, norm_hash=job.norm_hash, source=source, result=result
+            )
+        return result
 
     def on_evaluated(self, job: EvalJob, result: CascadeResult) -> None:
-        """Update the frontier. The M1 policy in full: keep the best score
-        seen at the scoring stage."""
-        source = job.source_bytes.decode("utf-8", errors="replace")
+        """Track feedback for the next DEBUG-mode attempt.
 
+        Parent selection and archive admission both moved to `evaluate`,
+        which is async and can reach the database; `on_evaluated` stays
+        synchronous (the Controller calls it inline from its completion
+        handler) and does only in-memory bookkeeping.
+
+        The feedback is this candidate's own outcome, not the running best --
+        a deliberate change from M1, where the two were the same thing because
+        the only candidate ever evaluated against was the running best. Under
+        a recipe that shows several programs, "the global best just improved"
+        is a different fact from "the program you just tried scored X", and a
+        DEBUG attempt needs the latter.
+        """
         if result.ok:
-            metric_name = self.task.metrics[0].name
-            metric = result.metric(metric_name, stage=self.scoring_stage)
-            if metric is not None and (self.best_score is None or metric.mean > self.best_score):
-                self.best_score = metric.mean
-                self.best_stage = self.scoring_stage
-                self.best_source = source
-                self.best_candidate_id = job.candidate_id
-                self.best_patch_depth = self.patch_depths.get(job.candidate_id, 0) if job.candidate_id else 0
-            self.last_feedback = EvalFeedback(stage=self.scoring_stage, score=self.best_score)
+            metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
+            self.last_feedback = EvalFeedback(stage=self.scoring_stage, score=metric.mean if metric else None)
             return
 
         failure = result.terminal_failure
@@ -482,14 +575,16 @@ async def execute_run(
     cache_namespace: str = "",
     machine_class: str = "local-dev",
     stages: tuple[str, ...] | None = None,
+    recipe: ContextRecipe | None = None,
     install_signal_handlers: bool = True,
     skip_preflight: bool = False,
 ) -> RunReport:
+    recipe_name = recipe.name if recipe is not None else BestOnly.name
     async with graph.tx() as cx:
         run_id = await q.insert_run(
             cx,
             task_name=task.name,
-            config=_config_json(config, allowed_tiers, stages),
+            config=_config_json(config, allowed_tiers, stages, recipe_name),
             runtime_image=runtime_image(),
             machine_class=machine_class,
             harness_version=HARNESS_VERSION,
@@ -511,6 +606,8 @@ async def execute_run(
         cache_namespace=cache_namespace,
         machine_class=machine_class,
         stages=stages,
+        recipe=recipe,
+        seed=config.seed,
     )
 
     prefix_tokens: dict[str, int] = {}
@@ -549,20 +646,28 @@ async def execute_run(
         prefix_tokens=prefix_tokens,
         sampling=sampling,
         mean_eval_s=mean_eval_s,
+        archive_size=len(harness.archive),
+        archive_occupancy=harness.archive.occupancy(),
+        recipe=recipe_name,
     )
 
 
-def _config_json(config: RunConfig, tiers: frozenset[Tier], stages: tuple[str, ...] | None) -> dict[str, Any]:
+def _config_json(
+    config: RunConfig, tiers: frozenset[Tier], stages: tuple[str, ...] | None, recipe_name: str
+) -> dict[str, Any]:
     payload = dict(dataclasses.asdict(config).items())
     payload["budget_usd"] = str(config.budget_usd)
     payload["allowed_tiers"] = sorted(t.value for t in tiers)
     payload["stages"] = list(stages) if stages else None
+    payload["recipe"] = recipe_name
     return payload
 
 
 def seed_program(task: TaskSpec, name: str = "grid.py") -> str:
-    """The starting program. M1 seeds from a hand-written candidate; M2's
-    archive is what replaces this."""
+    """The starting program: still a hand-written candidate, still needed to
+    give a run something to run at all. What M2 changed is what happens to it
+    once it is evaluated -- `RunHarness.seed` registers it in the archive like
+    any other candidate, rather than holding it as separate bootstrap state."""
     path = task.evaluator_path.parent / "candidates" / name
     return path.read_text()
 
