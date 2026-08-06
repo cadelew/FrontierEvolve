@@ -72,6 +72,32 @@ async def finish_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, *,
     )
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class RunRow:
+    id: uuid.UUID
+    task_name: str
+    runtime_image: str
+    harness_version: str
+    normalizer_version: str
+    cache_namespace: str
+    status: str
+
+
+async def get_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> RunRow | None:
+    """The run row's identity and provenance fields -- what `--resume` checks
+    before continuing, and the cache namespace it continues under."""
+    row = await (
+        await cx.execute(
+            """
+            SELECT id, task_name, runtime_image, harness_version, normalizer_version, cache_namespace, status
+              FROM run WHERE id = %s
+            """,
+            (run_id,),
+        )
+    ).fetchone()
+    return RunRow(**row) if row is not None else None
+
+
 async def add_spend(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, usd: decimal.Decimal) -> decimal.Decimal:
     """Accumulate spend and return the new total.
 
@@ -636,6 +662,17 @@ async def archive_rows(
         )
         for r in rows
     ]
+
+
+async def candidate_hashes(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> list[tuple[str, str]]:
+    """Every (exact_hash, norm_hash) pair proposed so far in this run, for
+    rebuilding the gate's dedup index on `--resume` -- without it, a resumed
+    run would re-admit programs the gate had already rejected as duplicates
+    before the process restarted."""
+    rows = await (
+        await cx.execute("SELECT exact_hash, norm_hash FROM candidate WHERE run_id = %s", (run_id,))
+    ).fetchall()
+    return [(r["exact_hash"], r["norm_hash"]) for r in rows]
 
 
 async def inspired_by(cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.UUID) -> list[uuid.UUID]:

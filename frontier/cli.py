@@ -8,6 +8,7 @@ import decimal
 import pathlib
 import sys
 import tempfile
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from frontier.llm.routing import Tier
@@ -83,6 +84,7 @@ async def _run(args: argparse.Namespace) -> int:
     task = load_spec(resolve(args.task))
     tiers = frozenset(_TIER_NAMES[name] for name in args.tiers)
     recipe = build_recipe(args.recipe)
+    resume_run_id = uuid.UUID(args.resume) if args.resume else None
 
     config = RunConfig(
         task_ref=args.task,
@@ -113,6 +115,7 @@ async def _run(args: argparse.Namespace) -> int:
             stages=tuple(args.stages) if args.stages else None,
             recipe=recipe,
             skip_preflight=args.adapter != "anthropic",
+            resume_run_id=resume_run_id,
         )
     finally:
         await graph.close()
@@ -215,6 +218,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="best_only",
         choices=["best_only", "top_k", "cell_neighbours", "near_miss"],
         help="which context recipe selects what a Generator sees. Defaults to best_only, which is M1's behaviour.",
+    )
+    run.add_argument(
+        "--resume",
+        default=None,
+        metavar="RUN_ID",
+        help="continue an existing run instead of starting one. Refuses if --task, the runtime image, "
+        "the normalizer, or the harness version differ from what the run was started under.",
     )
     run.add_argument("--work-root", default=None)
     run.add_argument("--max-tokens", type=int, default=2048)

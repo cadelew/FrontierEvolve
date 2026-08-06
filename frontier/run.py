@@ -31,7 +31,7 @@ from frontier.eval.key import HARNESS_VERSION, runtime_image
 from frontier.eval.local import LocalRunner
 from frontier.graph import queries as q
 from frontier.graph.store import GraphStore
-from frontier.lineage import plan_storage
+from frontier.lineage import materialize, plan_storage
 from frontier.llm.adapter import Adapter
 from frontier.llm.cache_policy import PrefixCheck, evaluate_checks, minimum_for
 from frontier.llm.prompt import EvalFeedback, Parent, PromptBuilder
@@ -288,6 +288,56 @@ class RunHarness:
         await self._register_result(
             candidate_id=candidate_id, norm_hash=norm_hash, source=self.seed_source, result=result
         )
+
+    async def resume(self) -> None:
+        """Rebuild the in-memory state `seed()` would otherwise establish,
+        for a run whose process restarted. Called instead of `seed()`, never
+        alongside it -- reseeding an existing run would insert a second root
+        candidate the lineage never asked for.
+
+        Two things need rebuilding, both derivable from what a run already
+        persisted: the gate's dedup index (from every candidate's hashes, so
+        a resumed run does not re-propose what the gate already rejected),
+        and the archive (from `archive_rows` -- one query, not a candidate
+        by candidate replay -- with each elite's source reconstructed
+        through the same `materialize` that already round-trips lineage in
+        production).
+
+        `reclaim_expired_leases` lives here too. It is a no-op against
+        `generate()`'s own action-status writes, which never set a lease --
+        that machinery belongs to the queue-and-worker model `claim_ready_actions`
+        exists for, not the in-process controller this harness drives.
+        Called anyway so a worker pool adopting leases later gets crash
+        recovery for free on resume, rather than it being added when M3
+        happens to need it.
+        """
+        direction = self.task.metric_direction(self.task.metrics[0].name)
+        async with self.graph.tx() as cx:
+            await q.reclaim_expired_leases(cx, self.run_id)
+            pairs = await q.candidate_hashes(cx, self.run_id)
+            rows = await q.archive_rows(
+                cx,
+                self.run_id,
+                task_name=self.task.name,
+                metric=self.task.metrics[0].name,
+                stage=self.scoring_stage,
+                direction=direction,
+            )
+            for exact_hash, norm_hash in pairs:
+                self.gate.seen.add(exact_hash, norm_hash)
+            for row in rows:
+                source = await materialize(cx, self.store, row.candidate_id)
+                self.archive.consider(
+                    Elite(
+                        candidate_id=row.candidate_id,
+                        norm_hash=row.norm_hash,
+                        source=source,
+                        score=row.score,
+                        cell=row.cell,
+                        generation=row.generation,
+                        patch_depth=row.patch_depth,
+                    )
+                )
 
     async def _register_result(
         self, *, candidate_id: uuid.UUID, norm_hash: str, source: str, result: CascadeResult
@@ -562,6 +612,34 @@ async def preflight(adapter: Adapter, builder: PromptBuilder, tiers: frozenset[T
     return {c.model: c.tokens for c in checks}
 
 
+async def _check_resumable(graph: GraphStore, run_id: uuid.UUID, *, task: TaskSpec) -> str:
+    """Refuse to resume a run under conditions it was not run under.
+
+    A resume that silently proceeded despite a changed runtime image,
+    normalizer, or harness version would be a new run wearing the old one's
+    name -- its candidates would be compared against a memo keyed by
+    assumptions that no longer hold. Returns the cache_namespace to continue
+    under, which is the resumed run's own rather than anything the caller
+    passed.
+    """
+    async with graph.tx() as cx:
+        row = await q.get_run(cx, run_id)
+    if row is None:
+        raise ValueError(f"no such run: {run_id}")
+    if row.task_name != task.name:
+        raise ValueError(f"run {run_id} was task {row.task_name!r}, not {task.name!r}")
+    mismatches = {
+        "runtime_image": (row.runtime_image, runtime_image()),
+        "harness_version": (row.harness_version, HARNESS_VERSION),
+        "normalizer_version": (row.normalizer_version, NORMALIZER_VERSION),
+    }
+    bad = {k: v for k, v in mismatches.items() if v[0] != v[1]}
+    if bad:
+        detail = ", ".join(f"{k} was {old!r}, now {new!r}" for k, (old, new) in bad.items())
+        raise ValueError(f"run {run_id} cannot be resumed under different conditions: {detail}")
+    return row.cache_namespace
+
+
 async def execute_run(
     *,
     task: TaskSpec,
@@ -578,21 +656,31 @@ async def execute_run(
     recipe: ContextRecipe | None = None,
     install_signal_handlers: bool = True,
     skip_preflight: bool = False,
+    resume_run_id: uuid.UUID | None = None,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
-    async with graph.tx() as cx:
-        run_id = await q.insert_run(
-            cx,
-            task_name=task.name,
-            config=_config_json(config, allowed_tiers, stages, recipe_name),
-            runtime_image=runtime_image(),
-            machine_class=machine_class,
-            harness_version=HARNESS_VERSION,
-            normalizer_version=NORMALIZER_VERSION,
-            cache_namespace=cache_namespace,
-            seed=config.seed,
-            budget_usd=config.budget_usd,
-        )
+
+    if resume_run_id is not None:
+        run_id = resume_run_id
+        # The resumed run's own cache_namespace wins over whatever the caller
+        # passed -- the memo's cache key is namespaced by it, and continuing
+        # under a different one would silently stop deduplicating against
+        # everything the run already evaluated.
+        cache_namespace = await _check_resumable(graph, resume_run_id, task=task)
+    else:
+        async with graph.tx() as cx:
+            run_id = await q.insert_run(
+                cx,
+                task_name=task.name,
+                config=_config_json(config, allowed_tiers, stages, recipe_name),
+                runtime_image=runtime_image(),
+                machine_class=machine_class,
+                harness_version=HARNESS_VERSION,
+                normalizer_version=NORMALIZER_VERSION,
+                cache_namespace=cache_namespace,
+                seed=config.seed,
+                budget_usd=config.budget_usd,
+            )
 
     harness = RunHarness(
         task=task,
@@ -614,7 +702,10 @@ async def execute_run(
     if not skip_preflight:
         prefix_tokens = await preflight(adapter, harness.builder, allowed_tiers)
 
-    await harness.seed()
+    if resume_run_id is not None:
+        await harness.resume()
+    else:
+        await harness.seed()
 
     controller = Controller(
         config,
