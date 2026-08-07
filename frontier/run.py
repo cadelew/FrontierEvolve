@@ -70,6 +70,19 @@ def _strongest(allowed: frozenset[Tier]) -> Tier:
     return max(allowed, key=_TIER_STRENGTH.index)
 
 
+def _model_name(adapter: Adapter, tier: Tier) -> str:
+    """Which model this adapter would use for `tier`.
+
+    `TIER_MODELS` is Anthropic's table, so reading it directly recorded
+    `claude-haiku-4-5` on every action of an xAI run -- an attribution bug
+    that survives into `strategy_stats` and any cost analysis built on it.
+    Adapters that serve other providers expose `model_for`; the fakes do
+    not, and fall back to the table they are pretending to be.
+    """
+    model_for = getattr(adapter, "model_for", None)
+    return model_for(tier) if callable(model_for) else TIER_MODELS[tier]
+
+
 @dataclasses.dataclass
 class RunReport:
     run_id: uuid.UUID
@@ -307,6 +320,7 @@ class RunHarness:
         no_memo: bool = False,
         target_metric: tuple[str, float] | None = None,
         plateau_patience: int | None = None,
+        max_consecutive_generate_errors: int = 8,
     ) -> None:
         self.task = task
         self.graph = graph
@@ -358,6 +372,15 @@ class RunHarness:
         self.candidates_since_best = 0
         self.longest_plateau = 0
         self.plateau_escalations = 0
+        # Give-up. A permanently-failing adapter (rejected key, unknown
+        # model) otherwise loops forever: the CircuitBreaker keeps
+        # half-opening and re-tripping, no candidate is produced to count
+        # against max_candidates, and nothing is spent to exhaust the
+        # budget. Reset by any success, so transient rate limiting during a
+        # long run cannot accumulate into a false stop.
+        self.max_consecutive_generate_errors = max_consecutive_generate_errors
+        self._consecutive_generate_errors = 0
+        self.on_fatal: Callable[[str], None] | None = None
 
         contract_path = task.evaluator_path.parent / "contract.md"
         contract = contract_path.read_text() if contract_path.exists() else task.description
@@ -794,7 +817,7 @@ class RunHarness:
                 kind="generate",
                 mode=mode.value,
                 tier=outcome.tier.value,
-                model=TIER_MODELS[outcome.tier],
+                model=_model_name(self.generator.adapter, outcome.tier),
                 status="running",
                 parent_candidate_id=parent_id,
                 context_recipe=recipe_name,
@@ -814,7 +837,14 @@ class RunHarness:
                     # it produced nothing.
                     self.scheduler.update(arm, reward=0.0)
                     await q.set_action_reward(cx, action_id, 0.0)
+                self._consecutive_generate_errors += 1
+                if self._consecutive_generate_errors >= self.max_consecutive_generate_errors and self.on_fatal:
+                    self.on_fatal(
+                        f"{self._consecutive_generate_errors} consecutive generate failures, last: "
+                        f"{type(outcome.error).__name__}: {outcome.error}"
+                    )
                 return []
+            self._consecutive_generate_errors = 0
 
             proposal = outcome.proposal
             assert proposal is not None
@@ -1220,6 +1250,7 @@ async def execute_run(
     # it. note_target_reached is a plain flag flip, so this needs no
     # database access on either side of the call.
     harness.on_target_reached = controller.note_target_reached
+    harness.on_fatal = controller.note_fatal
     if harness.spent_at_target is not None:
         # The seed itself already met the target, checked before the
         # Controller existed to be told -- tell it now so the run doesn't

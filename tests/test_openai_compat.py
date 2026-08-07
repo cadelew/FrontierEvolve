@@ -11,7 +11,7 @@ import decimal
 import pytest
 
 from frontier.llm.adapter import AdapterError, RateLimited, RefusalError
-from frontier.llm.openai_compat import OpenAICompatibleAdapter, usage_from_openai
+from frontier.llm.openai_compat import OpenAICompatibleAdapter, provider_reported_cost, usage_from_openai
 from frontier.llm.pricing import UnknownModelError, cost_of
 from frontier.llm.prompt import PromptParts
 from frontier.llm.routing import Mode, Tier
@@ -205,3 +205,68 @@ def test_an_unknown_provider_names_the_known_ones():
 def test_a_missing_model_is_refused():
     with pytest.raises(ValueError, match="`model` or `models`"):
         OpenAICompatibleAdapter(provider="xai", client=object())
+
+
+# -- reasoning tokens and provider-reported cost -------------------------------
+
+
+def test_reasoning_tokens_are_added_to_output_not_ignored():
+    """Measured against a real grok-4.5 reply: prompt=235, completion=60,
+    reasoning=96, total=391. 235+60+96 == 391, so reasoning sits *outside*
+    completion_tokens and is billed. Reading completion_tokens alone
+    undercounts output on exactly the models where output dominates cost."""
+    usage = usage_from_openai(
+        {
+            "prompt_tokens": 235,
+            "completion_tokens": 60,
+            "total_tokens": 391,
+            "prompt_tokens_details": {"cached_tokens": 128},
+            "completion_tokens_details": {"reasoning_tokens": 96},
+        }
+    )
+    assert usage.output_tokens == 156
+    assert usage.input_tokens == 107
+    assert usage.input_tokens + usage.cache_read_input_tokens + usage.output_tokens == 391
+
+
+def test_a_reasoning_heavy_reply_costs_more_than_its_completion_alone_suggests():
+    quiet = usage_from_openai({"prompt_tokens": 100, "completion_tokens": 50})
+    thinking = usage_from_openai(
+        {"prompt_tokens": 100, "completion_tokens": 50, "completion_tokens_details": {"reasoning_tokens": 5000}}
+    )
+    assert cost_of("grok-4.5", thinking) > cost_of("grok-4.5", quiet) * 10
+
+
+def test_provider_reported_cost_is_read_in_usd():
+    """One tick is 1e-10 USD, calibrated against our price table on two
+    real requests."""
+    assert provider_reported_cost({"cost_in_usd_ticks": 19604000}) == decimal.Decimal("0.001960")
+
+
+def test_provider_reported_cost_is_none_when_absent():
+    assert provider_reported_cost({"prompt_tokens": 10}) is None
+
+
+def test_provider_reported_cost_survives_a_junk_value():
+    assert provider_reported_cost({"cost_in_usd_ticks": "not-a-number"}) is None
+
+
+async def test_the_providers_own_cost_wins_over_the_price_table():
+    payload = _ok_payload(usage={"prompt_tokens": 1000, "completion_tokens": 500, "cost_in_usd_ticks": 12345000})
+    adapter = _adapter(_FakeResponse(payload))
+    proposal = await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+    assert proposal.cost_usd == decimal.Decimal("0.001234")
+
+
+async def test_the_price_table_is_used_when_the_provider_reports_no_cost():
+    payload = _ok_payload(usage={"prompt_tokens": 1000, "completion_tokens": 500})
+    adapter = _adapter(_FakeResponse(payload))
+    proposal = await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+    assert proposal.cost_usd == cost_of("grok-4.5", usage_from_openai(payload["usage"]))
+
+
+def test_model_for_reports_the_providers_model_not_anthropics():
+    """run.py records this on every action row; reading Anthropic's
+    TIER_MODELS here labelled every xAI action `claude-haiku-4-5`."""
+    adapter = _adapter(_FakeResponse(_ok_payload()))
+    assert adapter.model_for(Tier.CHEAP) == "grok-4.5"

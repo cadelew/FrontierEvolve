@@ -136,6 +136,9 @@ class AnthropicAdapter:
         self.max_tokens = max_tokens
         self.effort = effort
 
+    def model_for(self, tier: Tier) -> str:
+        return TIER_MODELS[tier]
+
     async def propose(self, *, parts: PromptParts, mode: Mode, tier: Tier) -> Proposal:
         body = shape_request(tier=tier, parts=parts, max_tokens=self.max_tokens, effort=self.effort)
         started = time.monotonic()

@@ -201,6 +201,21 @@ class Controller:
     def note_target_reached(self) -> None:
         self._target_hit = True
 
+    def note_fatal(self, message: str) -> None:
+        """Stop the run: something is failing in a way retrying cannot fix.
+
+        The gap this closes: an adapter error that recurs (a rejected API
+        key, a model id the provider does not recognise) trips the
+        CircuitBreaker, which opens for its cooldown, half-opens, fails
+        again, and re-opens -- forever. Nothing else terminates the run,
+        because no candidate is ever produced to count against
+        max_candidates and no money is ever spent to exhaust the budget. A
+        rejected key hung a run for ten minutes before this existed, and
+        would have hung a 250-candidate run indefinitely.
+        """
+        self.errors.append(("fatal", message))
+        self._stopped = StopReason.FATAL
+
     # -- adaptive sampler concurrency ---------------------------------------
 
     def _adapt_sampler(self) -> None:

@@ -21,7 +21,7 @@ import pytest
 
 from bench.tasks.circle_packing.task import SPEC
 from frontier.archive import Elite
-from frontier.control.loop import RunConfig
+from frontier.control.loop import RunConfig, StopReason
 from frontier.control.sched import Arm, DiscountedUCB, build_scheduler
 from frontier.eval.key import HARNESS_VERSION
 from frontier.graph import queries as q
@@ -606,3 +606,47 @@ async def test_escalating_resets_the_counter_so_it_does_not_fire_forever(graph, 
     assert harness.candidates_since_best == 0
     assert harness._plateau_triggered() is False
     assert harness.plateau_escalations == 1
+
+
+# -- fail fast on a permanently broken adapter ---------------------------------
+
+
+async def test_a_permanently_failing_adapter_stops_the_run_instead_of_spinning(graph, tmp_path):
+    """A rejected API key trips the CircuitBreaker, which opens, half-opens
+    after its cooldown, fails again, and re-opens -- forever. No candidate is
+    produced to count against max_candidates and nothing is spent to exhaust
+    the budget, so before the give-up existed a bad key hung a real run for
+    ten minutes and would have hung a 250-candidate run indefinitely."""
+    from frontier.llm.adapter import AdapterError
+
+    class _AlwaysFails:
+        def model_for(self, tier):
+            return "broken-model"
+
+        async def propose(self, *, parts, mode, tier):
+            raise AdapterError("HTTP 400: Incorrect API key provided")
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=_AlwaysFails(),
+        config=RunConfig(
+            max_candidates=250,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import",),
+        cache_namespace="fail-fast",
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+
+    assert report.summary.stop_reason is StopReason.FATAL
+    assert report.summary.spent_usd == decimal.Decimal(0)
+    assert report.admitted <= 1  # the seed only -- no LLM candidate ever landed

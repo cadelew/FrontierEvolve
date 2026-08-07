@@ -24,6 +24,7 @@ nothing here claims a cacheable prefix, and `count_prefix_tokens` says so.
 
 from __future__ import annotations
 
+import decimal
 import os
 import time
 from typing import Any
@@ -59,21 +60,57 @@ _RETRYABLE_STATUS = {408, 409, 429, 500, 502, 503, 504}
 def usage_from_openai(payload: dict[str, Any]) -> Usage:
     """Map an OpenAI-shaped `usage` object onto our Anthropic-shaped one.
 
-    `cached_tokens` is a subset of `prompt_tokens`, so the fresh count is the
-    difference. Clamped at zero: a provider reporting more cached than total
-    is wrong, but a negative token count would flow into `cost_of` and
+    Two subset/superset traps, both silent if got wrong:
+
+    `cached_tokens` is a *subset* of `prompt_tokens`, so the fresh count is
+    the difference. Clamped at zero -- a provider reporting more cached than
+    total is wrong, but a negative token count would flow into `cost_of` and
     produce a negative cost, which is worse than being slightly off.
+
+    `reasoning_tokens` is *not* inside `completion_tokens` on xAI, and is
+    billed. Measured rather than assumed: a grok-4.5 reply reported
+    prompt=235, completion=60, reasoning=96, total=391 -- and 235+60+96 is
+    exactly 391, so the three are disjoint. Reading `completion_tokens`
+    alone would undercount output on every reasoning model, which is
+    precisely where output dominates cost.
     """
     prompt_tokens = int(payload.get("prompt_tokens") or 0)
     completion_tokens = int(payload.get("completion_tokens") or 0)
-    details = payload.get("prompt_tokens_details") or {}
-    cached = int(details.get("cached_tokens") or 0)
+    prompt_details = payload.get("prompt_tokens_details") or {}
+    completion_details = payload.get("completion_tokens_details") or {}
+    cached = int(prompt_details.get("cached_tokens") or 0)
+    reasoning = int(completion_details.get("reasoning_tokens") or 0)
     return Usage(
         input_tokens=max(0, prompt_tokens - cached),
-        output_tokens=completion_tokens,
+        output_tokens=completion_tokens + reasoning,
         cache_creation_input_tokens=0,
         cache_read_input_tokens=min(cached, prompt_tokens),
     )
+
+
+# xAI reports `cost_in_usd_ticks` alongside usage. Calibrated against our own
+# price table on two requests of very different shapes: the implied rate came
+# out at 1.081e-10 and 1.013e-10 USD per tick, and the closer agreement on the
+# larger, output-dominated sample is the one to trust. So one tick is 1e-10 USD.
+_USD_PER_TICK = decimal.Decimal(1) / decimal.Decimal(10**10)
+
+
+def provider_reported_cost(usage_payload: dict[str, Any]) -> decimal.Decimal | None:
+    """The provider's own figure for what a request cost, if it gave one.
+
+    Preferred over `cost_of` wherever available: it is authoritative, it
+    cannot drift out of date the way a hand-maintained price table does, and
+    it sidesteps having to model each provider's cache and long-context
+    tiering exactly. `None` when the provider says nothing, which is when
+    the price table earns its keep.
+    """
+    ticks = usage_payload.get("cost_in_usd_ticks")
+    if ticks is None:
+        return None
+    try:
+        return (decimal.Decimal(int(ticks)) * _USD_PER_TICK).quantize(decimal.Decimal("0.000001"))
+    except (TypeError, ValueError, ArithmeticError):
+        return None
 
 
 class OpenAICompatibleAdapter:
@@ -132,6 +169,12 @@ class OpenAICompatibleAdapter:
             self._client = httpx.AsyncClient(timeout=self.timeout_s)
         return self._client
 
+    def model_for(self, tier: Tier) -> str:
+        """Which model this adapter uses for `tier`. Read by `run.py` when
+        recording an action, so a non-Anthropic run does not record an
+        Anthropic model name."""
+        return self.models[tier]
+
     def body_for(self, *, parts: PromptParts, tier: Tier) -> dict[str, Any]:
         """Pure, so the request shape can be asserted without a network call.
 
@@ -188,13 +231,19 @@ class OpenAICompatibleAdapter:
             raise AdapterError(f"response carried no text (finish_reason={finish_reason!r})")
 
         model = payload.get("model") or self.models[tier]
-        usage = usage_from_openai(payload.get("usage") or {})
+        usage_payload = payload.get("usage") or {}
+        usage = usage_from_openai(usage_payload)
+        # The provider's own number wins when it gives one; the price table
+        # is the fallback for providers that report tokens only.
+        cost = provider_reported_cost(usage_payload)
+        if cost is None:
+            cost = cost_of(model, usage)
 
         return Proposal(
             text=text,
             model=model,
             usage=usage,
-            cost_usd=cost_of(model, usage),
+            cost_usd=cost,
             price_table_version=PRICE_TABLE_VERSION,
             stop_reason=finish_reason,
             request_id=response.headers.get("x-request-id"),
