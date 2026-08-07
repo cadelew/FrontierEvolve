@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import os
 import pathlib
+import time
 from collections.abc import AsyncIterator
 
 import psycopg
@@ -90,6 +91,17 @@ class GraphStore:
 
     def __init__(self, pool: psycopg_pool.AsyncConnectionPool[psycopg.AsyncConnection[DictRow]]) -> None:
         self._pool = pool
+        # M5's graph-overhead metric: accumulated wall-clock spent inside
+        # tx(), for "graph overhead as % of wall-clock" (docs/plan.md:516).
+        # A lower bound, not a precise figure -- it includes this counter's
+        # own bookkeeping cost, and excludes any DB time that goes through
+        # the pool via a path other than tx() (there is none today, but
+        # nothing enforces that staying true). Meaningful per-run only when
+        # a GraphStore is constructed fresh per run, which is the current
+        # convention everywhere it's built (CLI, execute_run's callers,
+        # tests) -- a GraphStore shared across multiple runs would mix
+        # their overhead into one number.
+        self.cumulative_tx_s = 0.0
 
     @classmethod
     async def connect(cls, dsn: str | None = None, *, min_size: int = 2, max_size: int = 8) -> GraphStore:
@@ -113,8 +125,12 @@ class GraphStore:
         Twenty round-trips per candidate would inflate the very graph-overhead
         number the milestone has to report honestly.
         """
-        async with self._pool.connection() as conn, conn.transaction():
-            yield conn
+        start = time.monotonic()
+        try:
+            async with self._pool.connection() as conn, conn.transaction():
+                yield conn
+        finally:
+            self.cumulative_tx_s += time.monotonic() - start
 
     async def close(self) -> None:
         await self._pool.close()

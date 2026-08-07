@@ -64,6 +64,18 @@ async def test_a_run_produces_scored_candidates(graph, tmp_path):
     assert report.subprocess_count > 0
 
 
+async def test_a_real_run_populates_verified_score_and_graph_overhead(graph, tmp_path):
+    """Two of M5's remaining reported metrics, against a real run rather
+    than hand-built rows: best_verified_score needs a verification stage
+    actually in scope (unlike _run()'s default _FAST_STAGES, which stops
+    before s3_holdout), and graph_overhead_fraction needs GraphStore.tx()
+    to have actually run inside a real execute_run call."""
+    report = await _run(graph, tmp_path, stages=None, config=_config(max_candidates=6))
+    assert report.best_verified_score is not None
+    assert report.graph_overhead_fraction is not None
+    assert 0.0 < report.graph_overhead_fraction <= 1.0
+
+
 async def test_every_rejection_is_typed_and_none_are_unhandled(graph, tmp_path):
     """The M1 criterion. `generate_failures` counts tasks that raised out of
     the loop; a gate rejection is a handled outcome and is counted separately."""

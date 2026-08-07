@@ -74,6 +74,30 @@ def test_migrations_are_idempotent(dsn):
     assert apply_migrations(dsn) == []  # the session fixture already applied them
 
 
+# -- graph overhead (M5) -----------------------------------------------------
+
+
+async def test_tx_accumulates_elapsed_time(graph):
+    """M5's graph-overhead metric reads GraphStore.cumulative_tx_s directly
+    -- confirms tx() actually accumulates across multiple transactions
+    rather than only timing the most recent one."""
+    before = graph.cumulative_tx_s
+    async with graph.tx() as cx:
+        await cx.execute("SELECT 1")
+    async with graph.tx() as cx:
+        await cx.execute("SELECT 1")
+    assert graph.cumulative_tx_s > before
+
+
+async def test_tx_accumulates_even_when_the_transaction_raises(graph):
+    before = graph.cumulative_tx_s
+    with pytest.raises(RuntimeError):
+        async with graph.tx() as cx:
+            await cx.execute("SELECT 1")
+            raise RuntimeError("boom")
+    assert graph.cumulative_tx_s > before
+
+
 # -- runs ------------------------------------------------------------------
 
 
@@ -1098,3 +1122,130 @@ async def test_strategy_stats_honours_minimize_direction(graph):
         )
     assert stats[0].improved == 1
     assert stats[0].mean_delta == pytest.approx(3.0)
+
+
+# -- M5: best_verified_score, failure_family_rate ----------------------------
+
+
+async def _candidate_evaluated_at(
+    graph, run_id, *, stage, score=None, status="ok", failure_signature=None
+) -> uuid.UUID:
+    norm_hash = f"ast1:{uuid.uuid4().hex}"
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx,
+            run_id=run_id,
+            generation=0,
+            exact_hash=f"sha256:{uuid.uuid4().hex}",
+            norm_hash=norm_hash,
+            source_hash=f"sha256:{uuid.uuid4().hex}",
+        )
+        inputs = _key_inputs(norm_hash=norm_hash, stage=stage)
+        if status == "ok":
+            result = _ok_result(stage=stage, metrics=(Metric(name="total_radius", mean=score, variance=0.0, n=1),))
+        else:
+            result = EvalResult(
+                status=EvalStatus.FAILED,
+                stage=stage,
+                duration_s=0.1,
+                failure_kind=FailureKind.CONSTRAINT_VIOLATION,
+                failure_signature=failure_signature,
+                machine_class="local-dev",
+                evaluator_version="1",
+            )
+        evaluation_id, _ = await q.upsert_evaluation(
+            cx, key=cache_key(inputs), inputs=inputs, run_id=run_id, result=result
+        )
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=candidate_id,
+            dst_type="evaluation",
+            dst_id=evaluation_id,
+        )
+    return candidate_id
+
+
+async def test_best_verified_score_reads_the_verification_stage_not_scoring(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=999.0)  # scoring stage -- must be ignored
+    await _candidate_evaluated_at(graph, run_id, stage="s3_holdout", score=1.5)
+    await _candidate_evaluated_at(graph, run_id, stage="s3_holdout", score=2.0)
+
+    async with graph.tx() as cx:
+        best = await q.best_verified_score(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s3_holdout",
+            direction=MetricDirection.MAXIMIZE,
+        )
+    assert best == 2.0
+
+
+async def test_best_verified_score_is_none_when_nothing_was_verified(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=1.0)
+
+    async with graph.tx() as cx:
+        best = await q.best_verified_score(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s3_holdout",
+            direction=MetricDirection.MAXIMIZE,
+        )
+    assert best is None
+
+
+async def test_best_verified_score_honours_minimize_direction(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    await _candidate_evaluated_at(graph, run_id, stage="s3_holdout", score=5.0)
+    await _candidate_evaluated_at(graph, run_id, stage="s3_holdout", score=1.0)
+
+    async with graph.tx() as cx:
+        best = await q.best_verified_score(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s3_holdout",
+            direction=MetricDirection.MINIMIZE,
+        )
+    assert best == 1.0
+
+
+async def test_failure_family_rate_counts_repeats_not_first_occurrences(graph):
+    run_id = await _make_run(graph)
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", status="failed", failure_signature="overlap")
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", status="failed", failure_signature="overlap")
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", status="failed", failure_signature="overlap")
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", status="failed", failure_signature="out_of_bounds")
+
+    async with graph.tx() as cx:
+        stats = await q.failure_family_rate(cx, run_id)
+
+    assert stats.total_failed == 4
+    assert stats.distinct_signatures == 2
+    assert stats.repeated == 2  # "overlap" repeated twice beyond its first occurrence
+    assert stats.repeated_rate == pytest.approx(0.5)
+
+
+async def test_failure_family_rate_is_none_when_nothing_failed(graph):
+    run_id = await _make_run(graph)
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=1.0)
+
+    async with graph.tx() as cx:
+        stats = await q.failure_family_rate(cx, run_id)
+    assert stats.total_failed == 0
+    assert stats.repeated_rate is None

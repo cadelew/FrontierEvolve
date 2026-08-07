@@ -1128,3 +1128,82 @@ async def bandit_health(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID)
     total = row["total_cost"]
     fraction = float(row["explore_cost"] or 0) / float(total) if total else None
     return BanditHealth(unresolved=row["unresolved"], explore_spend_fraction=fraction)
+
+
+# -- M5: the ablation harness's remaining reported metrics -------------------
+
+
+async def best_verified_score(
+    cx: psycopg.AsyncConnection[DictRow],
+    run_id: uuid.UUID,
+    *,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+) -> float | None:
+    """The best value of `metric` actually measured at `stage` -- a
+    verification (held-out) stage, not the scoring stage `best_score`
+    reads. Distinct numbers on purpose: a candidate can score well during
+    search and still not hold up against held-out data, which is the whole
+    reason `s3_holdout`-style stages exist. `None` if nothing in this run
+    was ever verified.
+    """
+    order = "DESC" if direction is MetricDirection.MAXIMIZE else "ASC"
+    row = await (
+        await cx.execute(
+            f"""
+            SELECT (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+              FROM candidate c
+              JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+              JOIN evaluation e ON e.id = ev.dst_id
+             WHERE c.run_id = %(run_id)s AND e.task_name = %(task_name)s AND e.stage = %(stage)s
+               AND e.status = 'ok' AND e.metrics ? %(metric)s
+             ORDER BY score {order}
+             LIMIT 1
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage, "metric": metric},
+        )
+    ).fetchone()
+    return row["score"] if row is not None else None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FailureFamilyStats:
+    """How often a failure in this run is a *repeat* of one already seen,
+    rather than a new kind -- the plan's "repeated failure-family rate"
+    (docs/plan.md:516). `None` rate when nothing failed: 0/0 is not the
+    same claim as "every failure was unique."""
+
+    total_failed: int
+    distinct_signatures: int
+    repeated: int
+
+    @property
+    def repeated_rate(self) -> float | None:
+        return self.repeated / self.total_failed if self.total_failed else None
+
+
+async def failure_family_rate(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> FailureFamilyStats:
+    """Grouped by `evaluation.failure_signature`, scoped through this run's
+    own `evaluated_by` edges rather than `evaluation.first_run_id` -- the
+    memo can serve an evaluation first written by a different run, and
+    first_run_id would then misattribute it away from every later run that
+    actually saw the failure.
+    """
+    rows = await (
+        await cx.execute(
+            """
+            SELECT e.failure_signature, count(*) AS n
+              FROM candidate c
+              JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+              JOIN evaluation e ON e.id = ev.dst_id
+             WHERE c.run_id = %s AND e.status = 'failed' AND e.failure_signature IS NOT NULL
+             GROUP BY e.failure_signature
+            """,
+            (run_id,),
+        )
+    ).fetchall()
+    total = sum(r["n"] for r in rows)
+    repeated = sum(r["n"] - 1 for r in rows if r["n"] > 1)
+    return FailureFamilyStats(total_failed=total, distinct_signatures=len(rows), repeated=repeated)

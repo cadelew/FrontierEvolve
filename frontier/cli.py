@@ -157,8 +157,17 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
     print(f"memo hits    {report.cache_hits}")
     if report.best_score is not None:
         print(f"best score   {report.best_score:.6g} at {report.best_stage}")
+    if report.best_verified_score is not None:
+        print(f"verified     best score {report.best_verified_score:.6g} on held-out data")
     if report.spent_at_target is not None:
         print(f"target       reached at ${report.spent_at_target} ({report.candidates_at_target} candidates)")
+    if report.failed_evaluations:
+        rate = (
+            f"{report.failure_family_repeated_rate:.1%}" if report.failure_family_repeated_rate is not None else "n/a"
+        )
+        print(f"failures     {report.failed_evaluations} evaluations failed, {rate} repeated an earlier family")
+    if report.graph_overhead_fraction is not None:
+        print(f"graph        {report.graph_overhead_fraction:.1%} of wall-clock spent in transactions (lower bound)")
     if report.archive_size:
         print(
             f"archive      {report.archive_size} cells occupied ({report.archive_occupancy:.1%}), recipe={report.recipe}"

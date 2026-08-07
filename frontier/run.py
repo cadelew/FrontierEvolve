@@ -93,6 +93,10 @@ class RunReport:
     arms_missing_from_strategy_stats: int = 0
     spent_at_target: decimal.Decimal | None = None
     candidates_at_target: int | None = None
+    best_verified_score: float | None = None
+    failure_family_repeated_rate: float | None = None
+    failed_evaluations: int = 0
+    graph_overhead_fraction: float | None = None
 
     @property
     def sampler_bound(self) -> bool:
@@ -362,6 +366,7 @@ class RunHarness:
                 "so there is nothing for the search to optimize against"
             )
         self.scoring_stage = scoring[-1]
+        self.verification_stages = tuple(verification)
 
         runner = LocalRunner(store=store, work_root=work_root / "eval", machine_class=machine_class)
         memo = MemoStore(
@@ -1166,10 +1171,22 @@ async def execute_run(
             stage=harness.scoring_stage,
             direction=task.metric_direction(metric),
         )
+        verified_score = None
+        if harness.verification_stages:
+            verified_score = await q.best_verified_score(
+                cx,
+                run_id,
+                task_name=task.name,
+                metric=metric,
+                stage=harness.verification_stages[-1],
+                direction=task.metric_direction(metric),
+            )
+        failure_stats = await q.failure_family_rate(cx, run_id)
 
     exercised_arms = set(scheduler.distribution()) if scheduler is not None else set()
     covered_arms = {(row.mode, row.tier) for row in strategy_rows}
     missing_arms = sum(1 for arm in exercised_arms if (arm.mode.value, arm.tier.value) not in covered_arms)
+    graph_overhead_fraction = graph.cumulative_tx_s / summary.wall_s if summary.wall_s > 0 else None
 
     return RunReport(
         run_id=run_id,
@@ -1206,6 +1223,10 @@ async def execute_run(
         arms_missing_from_strategy_stats=missing_arms,
         spent_at_target=harness.spent_at_target,
         candidates_at_target=harness.candidates_at_target,
+        best_verified_score=verified_score,
+        failure_family_repeated_rate=failure_stats.repeated_rate,
+        failed_evaluations=failure_stats.total_failed,
+        graph_overhead_fraction=graph_overhead_fraction,
     )
 
 
