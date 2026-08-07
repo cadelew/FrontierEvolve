@@ -243,6 +243,7 @@ async def _ablate(args: argparse.Namespace) -> int:
     from frontier.control.sched import build_scheduler
     from frontier.graph import queries as q
     from frontier.graph.store import GraphStore, default_dsn
+    from frontier.report.wandb_sink import log_run as wandb_log_run
     from frontier.run import execute_run, seed_program
     from frontier.store import ContentStore
     from frontier.tasks import load_spec
@@ -318,6 +319,10 @@ async def _ablate(args: argparse.Namespace) -> int:
                     f"[{label} seed={seed}] done -- {report.run_id} "
                     f"stopped={report.summary.stop_reason.value} spent=${report.summary.spent_usd} best={best}"
                 )
+                if args.wandb:
+                    wandb_log_run(
+                        report, task_name=task.name, ablation_label=label, seed=seed, project=args.wandb_project
+                    )
             finally:
                 await graph.close()
 
@@ -559,6 +564,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="required for any adapter other than fake -- this can spend real money across every cell",
     )
+    ablate.add_argument(
+        "--wandb",
+        action="store_true",
+        help="also log each finished cell to Weights & Biases for cross-seed comparison. Optional dependency "
+        "(pip install '.[wandb]'); a missing install or API key degrades to a warning, never loses a run",
+    )
+    ablate.add_argument("--wandb-project", default="frontier-evolve")
     ablate.set_defaults(func=_cmd_ablate)
 
     report = sub.add_parser("report", help="attribution reports over recorded runs")

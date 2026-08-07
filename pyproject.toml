@@ -23,6 +23,9 @@ dev = [
 numpy = [
     "numpy>=1.26",
 ]
+wandb = [
+    "wandb>=0.18",
+]
 
 [project.scripts]
 frontier = "frontier.cli:main"
@@ -84,6 +87,12 @@ strict_equality = true
 # annotating against it would be annotating a lie.
 module = ["bench.tasks.*"]
 disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+# Optional dependency (frontier/report/wandb_sink.py imports it lazily,
+# inside a try/except ImportError, only when --wandb is passed).
+module = ["wandb"]
+ignore_missing_imports = true
 
 [build-system]
 requires = ["hatchling"]
