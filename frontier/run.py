@@ -278,6 +278,7 @@ class RunHarness:
         seed: int = 0,
         scheduler: DiscountedUCB | None = None,
         verify_policy: VerifyPolicy | None = None,
+        no_memo: bool = False,
     ) -> None:
         self.task = task
         self.graph = graph
@@ -358,7 +359,14 @@ class RunHarness:
         self.scoring_stage = scoring[-1]
 
         runner = LocalRunner(store=store, work_root=work_root / "eval", machine_class=machine_class)
-        memo = MemoStore(graph, run_id=run_id, task=task, machine_class=machine_class, cache_namespace=cache_namespace)
+        memo = MemoStore(
+            graph,
+            run_id=run_id,
+            task=task,
+            machine_class=machine_class,
+            cache_namespace=cache_namespace,
+            readable=False if no_memo else None,
+        )
         materializer = SourceMaterializer(work_root / "materialized")
         self.verify_policy = verify_policy if verify_policy is not None else ArchiveAdmissionVerifyPolicy()
         self.verified_count = 0
@@ -999,6 +1007,7 @@ async def execute_run(
     resume_run_id: uuid.UUID | None = None,
     scheduler: DiscountedUCB | None = None,
     verify_policy: VerifyPolicy | None = None,
+    no_memo: bool = False,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
     scheduler_name = "bandit" if scheduler is not None else "static"
@@ -1015,7 +1024,7 @@ async def execute_run(
             run_id = await q.insert_run(
                 cx,
                 task_name=task.name,
-                config=_config_json(config, allowed_tiers, stages, recipe_name, scheduler_name),
+                config=_config_json(config, allowed_tiers, stages, recipe_name, scheduler_name, no_memo),
                 runtime_image=runtime_image(),
                 machine_class=machine_class,
                 harness_version=HARNESS_VERSION,
@@ -1041,6 +1050,7 @@ async def execute_run(
         seed=config.seed,
         scheduler=scheduler,
         verify_policy=verify_policy,
+        no_memo=no_memo,
     )
 
     prefix_tokens: dict[str, int] = {}
@@ -1134,6 +1144,7 @@ def _config_json(
     stages: tuple[str, ...] | None,
     recipe_name: str,
     scheduler_name: str = "static",
+    no_memo: bool = False,
 ) -> dict[str, Any]:
     payload = dict(dataclasses.asdict(config).items())
     payload["budget_usd"] = str(config.budget_usd)
@@ -1141,6 +1152,7 @@ def _config_json(
     payload["stages"] = list(stages) if stages else None
     payload["recipe"] = recipe_name
     payload["scheduler"] = scheduler_name
+    payload["no_memo"] = no_memo
     return payload
 
 

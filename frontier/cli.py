@@ -119,6 +119,7 @@ async def _run(args: argparse.Namespace) -> int:
             skip_preflight=args.adapter != "anthropic",
             resume_run_id=resume_run_id,
             scheduler=scheduler,
+            no_memo=args.no_memo,
         )
     finally:
         await graph.close()
@@ -341,6 +342,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="static (default) is M1/M2's round-robin mode + fixed tier table, unchanged. bandit picks "
         "(mode, tier) jointly per generate call via a discounted UCB bandit, rewarded by archive "
         "admission per dollar.",
+    )
+    run.add_argument(
+        "--no-memo",
+        action="store_true",
+        help="disable the evaluation memo's reads for this run (writes are unaffected -- they remain the audit "
+        "trail). For M5's ablation config A: a loop-shaped baseline gets no benefit from memoization "
+        "regardless of the task's own determinism.",
     )
     run.add_argument("--work-root", default=None)
     run.add_argument("--max-tokens", type=int, default=2048)

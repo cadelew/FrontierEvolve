@@ -36,7 +36,7 @@ def _config(**kw) -> RunConfig:
     return RunConfig(**base)
 
 
-async def _run(graph, tmp_path, *, adapter=None, config=None, namespace="", stages=_FAST_STAGES):
+async def _run(graph, tmp_path, *, adapter=None, config=None, namespace="", stages=_FAST_STAGES, no_memo=False):
     return await execute_run(
         task=SPEC,
         graph=graph,
@@ -50,6 +50,7 @@ async def _run(graph, tmp_path, *, adapter=None, config=None, namespace="", stag
         stages=stages,
         install_signal_handlers=False,
         skip_preflight=True,
+        no_memo=no_memo,
     )
 
 
@@ -90,6 +91,17 @@ async def test_a_cache_namespace_forces_a_cold_run(graph, tmp_path):
     await _run(graph, tmp_path / "a")
     isolated = await _run(graph, tmp_path / "b", namespace="arm-b")
     assert isolated.cache_hits == 0
+
+
+async def test_no_memo_prevents_cross_run_reuse_even_in_a_shared_namespace(graph, tmp_path):
+    """M5's ablation config A: a loop-shaped baseline must see no benefit
+    from memoization at all, even across seeds sharing one cache_namespace
+    (the design this milestone uses so config B's memo has anything to hit).
+    Same setup as `test_the_memo_pays_off_across_runs`, --no-memo added --
+    contrasts directly with that test's second-run cache_hits > 0."""
+    await _run(graph, tmp_path / "a", no_memo=True)
+    second = await _run(graph, tmp_path / "b", no_memo=True)
+    assert second.cache_hits == 0, "a no-memo run must never read back what an earlier one wrote"
 
 
 async def test_the_budget_is_a_hard_stop(graph, tmp_path):
