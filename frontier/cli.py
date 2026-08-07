@@ -354,8 +354,10 @@ def _print_ablation_summary(rows: list[Any]) -> None:
 
 
 async def _report(args: argparse.Namespace) -> int:
-    if not args.recipes and not args.strategies and not args.ablation:
-        raise SystemExit("frontier report needs a report type, e.g. --recipes, --strategies, or --ablation")
+    if not args.recipes and not args.strategies and not args.ablation and not args.equal_n:
+        raise SystemExit(
+            "frontier report needs a report type, e.g. --recipes, --strategies, --ablation, or --equal-n N"
+        )
 
     from bench.registry import resolve
     from frontier.graph import queries as q
@@ -372,6 +374,19 @@ async def _report(args: argparse.Namespace) -> int:
             from frontier.ablation import summarize
 
             ablation_rows = await summarize(graph, task, machine_class=args.machine_class)
+        if args.equal_n:
+            from frontier.ablation import reverify_equal_n
+            from frontier.store import ContentStore
+
+            equal_n_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-ablate"))
+            equal_n_rows = await reverify_equal_n(
+                graph,
+                task,
+                machine_class=args.machine_class,
+                top_n=args.equal_n,
+                work_root=equal_n_root,
+                store=ContentStore(equal_n_root / "cas"),
+            )
         async with graph.tx() as cx:
             if args.recipes:
                 recipe_stats = await q.recipe_attribution(
@@ -404,7 +419,25 @@ async def _report(args: argparse.Namespace) -> int:
         if args.recipes or args.strategies:
             print()
         _print_ablation_summary(ablation_rows)
+    if args.equal_n:
+        if args.recipes or args.strategies or args.ablation:
+            print()
+        _print_equal_n(equal_n_rows)
     return 0
+
+
+def _print_equal_n(rows: list[Any]) -> None:
+    if not rows:
+        print("no finished ablation cells to re-verify (or the task has no verification stage)")
+        return
+    print(f"equal-N verification (top {rows[0].top_n} scoring candidates per seed, re-verified on held-out data)")
+    print(f"{'config':<8}{'seeds':>7}{'best':>10}{'mean':>10}{'verified':>11}{'fail rate':>11}")
+    for r in rows:
+        best = f"{r.mean_best_verified:.6g}" if r.mean_best_verified is not None else "n/a"
+        mean = f"{r.mean_mean_verified:.6g}" if r.mean_mean_verified is not None else "n/a"
+        fail = f"{r.verify_failure_rate:.1%}" if r.verify_failure_rate is not None else "n/a"
+        counts = f"{r.verified_ok}/{r.verified_attempted}"
+        print(f"{r.label:<8}{r.n_cells:>7}{best:>10}{mean:>10}{counts:>11}{fail:>11}")
 
 
 def _print_recipe_stats(stats: list[Any]) -> None:
@@ -597,6 +630,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="cross-seed means per config letter for M5's ablation ladder -- what `frontier ablate` ran",
     )
+    report.add_argument(
+        "--equal-n",
+        type=int,
+        default=None,
+        metavar="N",
+        help="re-verify each seed's top-N scoring candidates on held-out data, so configs that verify at "
+        "different rates stay comparable. Free -- evaluation is a local subprocess and already-verified "
+        "candidates come from the memo.",
+    )
+    report.add_argument("--work-root", default=None, help="where --equal-n finds stored candidate sources")
     report.add_argument(
         "--machine-class",
         default="ablate-live",

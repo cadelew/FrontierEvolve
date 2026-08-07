@@ -81,6 +81,11 @@ class RunRow:
     normalizer_version: str
     cache_namespace: str
     status: str
+    # Both are cache-key components. Anything re-evaluating a finished run's
+    # candidates (post-hoc verification, say) has to reproduce them exactly
+    # or every memo lookup misses and the work is redone from scratch.
+    machine_class: str
+    seed: int
 
 
 async def get_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> RunRow | None:
@@ -89,7 +94,8 @@ async def get_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> Ru
     row = await (
         await cx.execute(
             """
-            SELECT id, task_name, runtime_image, harness_version, normalizer_version, cache_namespace, status
+            SELECT id, task_name, runtime_image, harness_version, normalizer_version, cache_namespace,
+                   status, machine_class, seed
               FROM run WHERE id = %s
             """,
             (run_id,),
@@ -1245,6 +1251,60 @@ async def failure_family_rate(cx: psycopg.AsyncConnection[DictRow], run_id: uuid
 
 
 # -- M5: the ablation ladder ------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TopCandidateRow:
+    candidate_id: uuid.UUID
+    norm_hash: str
+    score: float
+
+
+async def top_candidates_by_score(
+    cx: psycopg.AsyncConnection[DictRow],
+    run_id: uuid.UUID,
+    *,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+    limit: int,
+) -> list[TopCandidateRow]:
+    """This run's best `limit` candidates by their *scoring*-stage score.
+
+    The entry point for equal-N post-hoc verification. A run under
+    `--scheduler static` verifies every candidate it evaluates, while one
+    under the M3 bandit verifies only those its `VerifyPolicy` admits -- so
+    comparing their `best_verified_score` compares a max over ~50 samples
+    against a max over ~5, which extreme-value statistics alone will
+    separate even for identical underlying quality. Selecting a fixed N per
+    run by scoring rank, then verifying exactly those, removes that.
+
+    `DISTINCT ON` collapses a candidate's several evaluations at the stage
+    (a memo re-serve writes another `evaluated_by` edge) to its best one,
+    so a candidate cannot occupy two of the N slots.
+    """
+    order = "DESC" if direction is MetricDirection.MAXIMIZE else "ASC"
+    rows = await (
+        await cx.execute(
+            f"""
+            SELECT id, norm_hash, score FROM (
+                SELECT DISTINCT ON (c.id) c.id AS id, c.norm_hash AS norm_hash,
+                       (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+                  FROM candidate c
+                  JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+                  JOIN evaluation e ON e.id = ev.dst_id
+                 WHERE c.run_id = %(run_id)s AND e.task_name = %(task_name)s AND e.stage = %(stage)s
+                   AND e.status = 'ok' AND e.metrics ? %(metric)s
+                 ORDER BY c.id, score {order}
+            ) best_per_candidate
+             ORDER BY score {order}
+             LIMIT %(limit)s
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage, "metric": metric, "limit": limit},
+        )
+    ).fetchall()
+    return [TopCandidateRow(candidate_id=r["id"], norm_hash=r["norm_hash"], score=r["score"]) for r in rows]
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

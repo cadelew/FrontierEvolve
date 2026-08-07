@@ -1366,6 +1366,85 @@ async def test_ablation_summarize_omits_configs_with_no_finished_cells(graph):
     assert {r.label for r in rows} == {"D"}  # A, B, C never ran -- must not appear as empty rows
 
 
+async def test_top_candidates_by_score_ranks_and_limits(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph, machine_class=_ABLATE_MC)
+    for score in (1.0, 5.0, 3.0, 4.0):
+        await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=score)
+
+    async with graph.tx() as cx:
+        top = await q.top_candidates_by_score(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+            limit=2,
+        )
+    assert [row.score for row in top] == [5.0, 4.0]
+    assert all(row.norm_hash for row in top)
+
+
+async def test_top_candidates_by_score_honours_minimize_direction(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph, machine_class=_ABLATE_MC)
+    for score in (1.0, 5.0, 3.0):
+        await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=score)
+
+    async with graph.tx() as cx:
+        top = await q.top_candidates_by_score(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MINIMIZE,
+            limit=2,
+        )
+    assert [row.score for row in top] == [1.0, 3.0]
+
+
+async def test_top_candidates_by_score_counts_a_candidate_once(graph):
+    """A memo re-serve writes a second `evaluated_by` edge to the same
+    candidate. Without DISTINCT ON, one candidate would occupy several of
+    the N slots and the equal-N comparison would silently shrink."""
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph, machine_class=_ABLATE_MC)
+    candidate_id = await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=7.0)
+    async with graph.tx() as cx:
+        rows = await (
+            await cx.execute("SELECT dst_id FROM edge WHERE src_id = %s AND kind = 'evaluated_by'", (candidate_id,))
+        ).fetchall()
+        # A second edge to the same evaluation, exactly as a memo hit writes.
+        await q.add_edge(
+            cx,
+            run_id=run_id,
+            kind="evaluated_by",
+            src_type="candidate",
+            src_id=candidate_id,
+            dst_type="evaluation",
+            dst_id=rows[0]["dst_id"],
+        )
+    await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=6.0)
+
+    async with graph.tx() as cx:
+        top = await q.top_candidates_by_score(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+            limit=2,
+        )
+    assert [row.candidate_id for row in top].count(candidate_id) == 1
+    assert [row.score for row in top] == [7.0, 6.0]
+
+
 async def test_ablation_summarize_does_not_blend_machine_classes(graph):
     """The failure this whole scoping exists to prevent: averaging a free
     validation matrix's results into the real one's cross-seed comparison."""
