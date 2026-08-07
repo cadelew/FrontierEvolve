@@ -643,6 +643,9 @@ async def test_a_permanently_failing_adapter_stops_the_run_instead_of_spinning(g
         allowed_tiers=frozenset({Tier.CHEAP}),
         stages=("s0_import",),
         cache_namespace="fail-fast",
+        # Below the CircuitBreaker's own threshold, so the give-up fires on
+        # the real errors rather than after several 30s cooldowns.
+        max_consecutive_generate_errors=3,
         install_signal_handlers=False,
         skip_preflight=True,
     )
@@ -650,3 +653,42 @@ async def test_a_permanently_failing_adapter_stops_the_run_instead_of_spinning(g
     assert report.summary.stop_reason is StopReason.FATAL
     assert report.summary.spent_usd == decimal.Decimal(0)
     assert report.admitted <= 1  # the seed only -- no LLM candidate ever landed
+
+
+async def test_transient_failures_do_not_trip_the_give_up(graph, tmp_path):
+    """RateLimited means try again -- a read timeout or a 429 says the
+    provider is slow, not that the run is broken. Counting it killed a
+    healthy grok-4.5 run at 18 candidates: a few slow replies tripped the
+    CircuitBreaker, its own 'every allowed tier is circuit-broken' verdict
+    counted as further failures, and the cascade hit the give-up ceiling."""
+    from frontier.llm.adapter import RateLimited
+
+    class _AlwaysRateLimited:
+        def model_for(self, tier):
+            return "slow-model"
+
+        async def propose(self, *, parts, mode, tier):
+            raise RateLimited("ReadTimeout")
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=_AlwaysRateLimited(),
+        config=RunConfig(
+            max_candidates=6,
+            budget_usd=decimal.Decimal("100"),
+            wall_clock_s=8.0,
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import",),
+        cache_namespace="transient-no-fatal",
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+    assert report.summary.stop_reason is not StopReason.FATAL

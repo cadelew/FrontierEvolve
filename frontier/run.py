@@ -44,7 +44,7 @@ from frontier.eval.local import LocalRunner
 from frontier.graph import queries as q
 from frontier.graph.store import GraphStore
 from frontier.lineage import materialize, plan_storage
-from frontier.llm.adapter import Adapter
+from frontier.llm.adapter import Adapter, RateLimited
 from frontier.llm.cache_policy import PrefixCheck, evaluate_checks, minimum_for
 from frontier.llm.prompt import EvalFeedback, Parent, PromptBuilder
 from frontier.llm.routing import TIER_MODELS, CircuitBreaker, Mode, StaticRouter, Tier
@@ -837,7 +837,21 @@ class RunHarness:
                     # it produced nothing.
                     self.scheduler.update(arm, reward=0.0)
                     await q.set_action_reward(cx, action_id, 0.0)
-                self._consecutive_generate_errors += 1
+                # Only non-retryable failures count toward giving up, and
+                # a retryable one is *ignored* rather than resetting the
+                # count. Both halves are load-bearing. Counting RateLimited
+                # killed a healthy run at 18 candidates: a few slow replies
+                # tripped the CircuitBreaker, and once open it answers every
+                # further call with an instant 'every allowed tier is
+                # circuit-broken' -- itself a RateLimited -- so the cascade
+                # reached the ceiling in seconds. But *resetting* on it is
+                # equally wrong: that same breaker verdict would then clear
+                # the count forever, and a genuinely dead adapter (rejected
+                # key) would never stop at all. Ignoring leaves real errors
+                # accumulating while transient noise neither helps nor hurts;
+                # only a successful generate clears the count.
+                if not isinstance(outcome.error, RateLimited):
+                    self._consecutive_generate_errors += 1
                 if self._consecutive_generate_errors >= self.max_consecutive_generate_errors and self.on_fatal:
                     self.on_fatal(
                         f"{self._consecutive_generate_errors} consecutive generate failures, last: "
@@ -1177,6 +1191,7 @@ async def execute_run(
     no_memo: bool = False,
     ablation_label: str | None = None,
     plateau_patience: int | None = None,
+    max_consecutive_generate_errors: int = 8,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
     scheduler_name = "bandit" if scheduler is not None else "static"
@@ -1224,6 +1239,7 @@ async def execute_run(
         no_memo=no_memo,
         target_metric=config.target_metric,
         plateau_patience=plateau_patience,
+        max_consecutive_generate_errors=max_consecutive_generate_errors,
     )
 
     prefix_tokens: dict[str, int] = {}

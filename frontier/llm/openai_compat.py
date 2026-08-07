@@ -131,7 +131,7 @@ class OpenAICompatibleAdapter:
         base_url: str | None = None,
         api_key: str | None = None,
         max_tokens: int = 2048,
-        timeout_s: float = 120.0,
+        timeout_s: float = 300.0,
         client: Any = None,
     ) -> None:
         if models is None:
