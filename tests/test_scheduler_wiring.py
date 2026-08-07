@@ -315,7 +315,15 @@ async def test_reward_is_attributed_to_the_arm_actually_used_not_just_requested(
 # -- the anti-collapse floors (PR5) -------------------------------------------
 
 
-async def _harness(graph, tmp_path, *, scheduler, stages=("s0_import",)) -> RunHarness:
+async def _harness(
+    graph,
+    tmp_path,
+    *,
+    scheduler,
+    stages=("s0_import",),
+    allowed_tiers=frozenset({Tier.CHEAP}),
+    plateau_patience=None,
+) -> RunHarness:
     async with graph.tx() as cx:
         run_id = await q.insert_run(
             cx,
@@ -337,9 +345,10 @@ async def _harness(graph, tmp_path, *, scheduler, stages=("s0_import",)) -> RunH
         seed_source=seed_program(SPEC),
         work_root=pathlib.Path(tmp_path),
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
-        allowed_tiers=frozenset({Tier.CHEAP}),
+        allowed_tiers=allowed_tiers,
         stages=stages,
         scheduler=scheduler,
+        plateau_patience=plateau_patience,
     )
 
 
@@ -537,3 +546,63 @@ async def test_bandit_verification_spawns_fewer_subprocesses_than_running_holdou
         graph, tmp_path, scheduler=None, max_candidates=80, stages=None, cache_namespace="subproc-ungated"
     )
     assert gated.subprocess_count < ungated.subprocess_count
+
+
+# -- plateau escalation --------------------------------------------------------
+
+
+async def test_plateau_escalation_is_off_unless_asked_for(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    harness.candidates_since_best = 10_000
+    assert harness._plateau_triggered() is False
+
+
+async def test_plateau_triggers_only_after_patience_is_exhausted(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
+    harness.candidates_since_best = 2
+    assert harness._plateau_triggered() is False
+    harness.candidates_since_best = 3
+    assert harness._plateau_triggered() is True
+
+
+async def test_escalation_forces_explore_at_the_strongest_allowed_tier(graph, tmp_path):
+    """The point of escalating: the bandit's own preference is what produced
+    the plateau, so the override ignores it and reaches for the most capable
+    tier the run is allowed."""
+    harness = await _harness(
+        graph,
+        tmp_path,
+        scheduler=build_scheduler("bandit", allowed_tiers=frozenset({Tier.CHEAP, Tier.MID, Tier.STRONG})),
+        allowed_tiers=frozenset({Tier.CHEAP, Tier.MID, Tier.STRONG}),
+        plateau_patience=2,
+    )
+    harness.candidates_since_best = 5
+
+    job = harness.next_job()
+    pick = job.payload
+    assert pick.arm.mode is Mode.EXPLORE
+    assert pick.arm.tier is Tier.STRONG
+    assert pick.escalated is True
+    assert pick.forced is True
+    assert harness.plateau_escalations == 1
+
+
+async def test_escalation_respects_a_cheap_only_run(graph, tmp_path):
+    """`--tiers cheap` is a spending decision. Escalation may not silently
+    promote past it."""
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=1)
+    harness.candidates_since_best = 4
+
+    pick = harness.next_job().payload
+    assert pick.arm.tier is Tier.CHEAP
+    assert pick.arm.mode is Mode.EXPLORE
+
+
+async def test_escalating_resets_the_counter_so_it_does_not_fire_forever(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
+    harness.candidates_since_best = 3
+
+    harness.next_job()
+    assert harness.candidates_since_best == 0
+    assert harness._plateau_triggered() is False
+    assert harness.plateau_escalations == 1

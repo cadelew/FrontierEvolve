@@ -132,6 +132,7 @@ async def _run(args: argparse.Namespace) -> int:
             resume_run_id=resume_run_id,
             scheduler=scheduler,
             no_memo=args.no_memo,
+            plateau_patience=args.plateau_patience,
         )
     finally:
         await graph.close()
@@ -170,8 +171,14 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
             f"{report.failure_family_repeated_rate:.1%}" if report.failure_family_repeated_rate is not None else "n/a"
         )
         print(f"failures     {report.failed_evaluations} evaluations failed, {rate} repeated an earlier family")
+    if report.longest_plateau:
+        escalated = f", {report.plateau_escalations} escalations" if report.plateau_escalations else ""
+        print(f"plateau      longest {report.longest_plateau} candidates with no new best{escalated}")
     if report.graph_overhead_fraction is not None:
-        print(f"graph        {report.graph_overhead_fraction:.1%} of wall-clock spent in transactions (lower bound)")
+        # Not a fraction of wall-clock: transactions from concurrent workers
+        # overlap, so this sums to more than the elapsed time whenever the
+        # pools are busy. Reported as what it actually is.
+        print(f"graph        {report.graph_overhead_fraction:.2f} transaction-seconds per wall-second (concurrent)")
     if report.archive_size:
         print(
             f"archive      {report.archive_size} cells occupied ({report.archive_occupancy:.1%}), recipe={report.recipe}"
@@ -537,6 +544,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="static (default) is M1/M2's round-robin mode + fixed tier table, unchanged. bandit picks "
         "(mode, tier) jointly per generate call via a discounted UCB bandit, rewarded by archive "
         "admission per dollar.",
+    )
+    run.add_argument(
+        "--plateau-patience",
+        type=int,
+        default=None,
+        metavar="N",
+        help="after N candidates with no new global best, force one EXPLORE at the strongest allowed tier "
+        "with a widened context. Off by default; needs --scheduler bandit. This is the only mechanism that "
+        "reacts to the search stalling rather than applying a fixed reservation throughout.",
     )
     run.add_argument(
         "--no-memo",

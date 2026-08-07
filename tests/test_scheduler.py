@@ -12,7 +12,16 @@ import random
 
 import pytest
 
-from frontier.control.sched import ArchiveAdmissionVerifyPolicy, Arm, CostTracker, DiscountedUCB, reward_for
+from frontier.archive import Admission, AdmissionKind
+from frontier.control.sched import (
+    NOVELTY_CREDIT,
+    ArchiveAdmissionVerifyPolicy,
+    Arm,
+    CostTracker,
+    DiscountedUCB,
+    quality_gain,
+    reward_for,
+)
 from frontier.eval.cascade import CascadeResult
 from frontier.llm.routing import Mode, Tier
 
@@ -24,25 +33,32 @@ C = Arm(Mode.RECOMBINE, Tier.MID)
 # -- reward_for (R3: cost normalization) -------------------------------------
 
 
+_REJECTED = Admission(AdmissionKind.REJECTED)
+_BEST = Admission(AdmissionKind.NEW_BEST, delta=1.0, span=2.0)
+
+
 def test_reward_is_zero_when_not_admitted():
     assert (
-        reward_for(admitted=False, action_cost=decimal.Decimal("0.01"), reference_cost=decimal.Decimal("0.01")) == 0.0
+        reward_for(admission=_REJECTED, action_cost=decimal.Decimal("0.01"), reference_cost=decimal.Decimal("0.01"))
+        == 0.0
     )
 
 
-def test_admission_at_the_reference_cost_scores_one():
-    assert reward_for(admitted=True, action_cost=decimal.Decimal("0.02"), reference_cost=decimal.Decimal("0.02")) == 1.0
+def test_a_new_best_at_the_reference_cost_scores_one():
+    assert (
+        reward_for(admission=_BEST, action_cost=decimal.Decimal("0.02"), reference_cost=decimal.Decimal("0.02")) == 1.0
+    )
 
 
 def test_an_arm_costing_four_times_the_reference_scores_a_quarter():
-    """The plan's stated ratio: a 4x-cost arm must admit 4x as often to earn
+    """The plan's stated ratio: a 4x-cost arm must deliver 4x the gain to earn
     the same expected reward as the reference arm."""
-    reward = reward_for(admitted=True, action_cost=decimal.Decimal("0.04"), reference_cost=decimal.Decimal("0.01"))
+    reward = reward_for(admission=_BEST, action_cost=decimal.Decimal("0.04"), reference_cost=decimal.Decimal("0.01"))
     assert reward == pytest.approx(0.25)
 
 
 def test_reward_is_zero_with_no_reference_cost_yet():
-    assert reward_for(admitted=True, action_cost=decimal.Decimal("0.01"), reference_cost=None) == 0.0
+    assert reward_for(admission=_BEST, action_cost=decimal.Decimal("0.01"), reference_cost=None) == 0.0
 
 
 @pytest.mark.parametrize(
@@ -50,7 +66,55 @@ def test_reward_is_zero_with_no_reference_cost_yet():
     [(decimal.Decimal("0"), decimal.Decimal("0.01")), (decimal.Decimal("0.01"), decimal.Decimal("0"))],
 )
 def test_reward_is_zero_for_non_positive_costs(action_cost, reference_cost):
-    assert reward_for(admitted=True, action_cost=action_cost, reference_cost=reference_cost) == 0.0
+    assert reward_for(admission=_BEST, action_cost=action_cost, reference_cost=reference_cost) == 0.0
+
+
+# -- graded reward (M5 follow-up) ---------------------------------------------
+
+
+def test_opening_an_empty_cell_scores_below_a_new_best():
+    """The flaw this grading exists to fix: these two were identical, so a
+    poor program landing in unexplored territory paid exactly what the best
+    program in the run paid."""
+    novel = quality_gain(Admission(AdmissionKind.NEW_CELL))
+    best = quality_gain(_BEST)
+    assert 0.0 < novel < best
+    assert best == 1.0
+
+
+def test_a_cell_improvement_scales_with_how_far_it_moved():
+    small = quality_gain(Admission(AdmissionKind.IMPROVED_CELL, delta=0.1, span=10.0))
+    large = quality_gain(Admission(AdmissionKind.IMPROVED_CELL, delta=5.0, span=10.0))
+    assert small < large
+    assert large == pytest.approx(0.5)
+
+
+def test_a_cell_improvement_cannot_exceed_a_new_best():
+    """A delta wider than the whole spread still tops out at 1.0 rather than
+    outscoring the outcome the run exists for."""
+    assert quality_gain(Admission(AdmissionKind.IMPROVED_CELL, delta=99.0, span=1.0)) == 1.0
+
+
+def test_a_tiny_improvement_still_beats_nothing():
+    gain = quality_gain(Admission(AdmissionKind.IMPROVED_CELL, delta=1e-9, span=1000.0))
+    assert gain > 0.0
+
+
+def test_an_improvement_with_no_scale_yet_takes_full_credit():
+    """Span is zero with fewer than two elites -- no scale to judge against,
+    so the delta is not divided by nothing."""
+    assert quality_gain(Admission(AdmissionKind.IMPROVED_CELL, delta=0.4, span=0.0)) == 1.0
+
+
+def test_reward_multiplies_gain_by_cost_efficiency():
+    """Both halves are live: a novelty admission on a reference-cost arm earns
+    the novelty credit, not full marks."""
+    reward = reward_for(
+        admission=Admission(AdmissionKind.NEW_CELL),
+        action_cost=decimal.Decimal("0.01"),
+        reference_cost=decimal.Decimal("0.01"),
+    )
+    assert reward == pytest.approx(NOVELTY_CREDIT)
 
 
 # -- CostTracker --------------------------------------------------------------

@@ -25,7 +25,7 @@ from typing import Any
 
 from frontier.agents.gate import Gate, SeenIndex
 from frontier.agents.generator import GenerateJob, Generator
-from frontier.archive import Archive, Elite, build_grid
+from frontier.archive import Admission, AdmissionKind, Archive, Elite, build_grid
 from frontier.context import BestOnly, CellNeighbours, ContextRecipe
 from frontier.control.loop import Controller, EvalJob, RunConfig, RunSummary
 from frontier.control.loop import GenerateJob as ControllerJob
@@ -59,6 +59,15 @@ from frontier.types import MetricDirection
 # it needs to actually run somewhere before there is a bandit to learn it's
 # worth running. DEBUG stays out; it needs the failure-retry loop (M4).
 _COLD_START_MODES = (Mode.REFINE, Mode.REFINE, Mode.EXPLORE, Mode.RECOMBINE)
+
+# Weakest to strongest. Used by plateau escalation, which wants the most
+# capable tier the run is allowed rather than the one the bandit currently
+# prefers -- the bandit's preference is what produced the plateau.
+_TIER_STRENGTH = (Tier.CHEAP, Tier.MID, Tier.STRONG)
+
+
+def _strongest(allowed: frozenset[Tier]) -> Tier:
+    return max(allowed, key=_TIER_STRENGTH.index)
 
 
 @dataclasses.dataclass
@@ -96,7 +105,16 @@ class RunReport:
     best_verified_score: float | None = None
     failure_family_repeated_rate: float | None = None
     failed_evaluations: int = 0
+    # Cumulative transaction-seconds divided by wall-seconds. NOT a fraction:
+    # concurrent workers hold overlapping transactions, so a busy run exceeds
+    # 1.0 routinely (a 40-candidate fake run measures ~2.4). Useful as a
+    # relative figure across runs, not as "percent of time spent in the graph".
     graph_overhead_fraction: float | None = None
+    # Plateau telemetry. `longest_plateau` is reported even when escalation is
+    # disabled, so a run can show whether it stalled without having to opt
+    # into doing anything about it.
+    plateau_escalations: int = 0
+    longest_plateau: int = 0
 
     @property
     def sampler_bound(self) -> bool:
@@ -288,6 +306,7 @@ class RunHarness:
         verify_policy: VerifyPolicy | None = None,
         no_memo: bool = False,
         target_metric: tuple[str, float] | None = None,
+        plateau_patience: int | None = None,
     ) -> None:
         self.task = task
         self.graph = graph
@@ -331,6 +350,14 @@ class RunHarness:
         self._diversity_actions = 0
         self.explore_floor_triggers = 0
         self.diversity_floor_triggers = 0
+        # Plateau escalation. `plateau_patience` is candidates-since-the-global-
+        # best-moved, not since the last admission: a stalled search goes on
+        # filling cells indefinitely, so admissions are exactly the wrong thing
+        # to count. None disables escalation entirely.
+        self.plateau_patience = plateau_patience
+        self.candidates_since_best = 0
+        self.longest_plateau = 0
+        self.plateau_escalations = 0
 
         contract_path = task.evaluator_path.parent / "contract.md"
         contract = contract_path.read_text() if contract_path.exists() else task.description
@@ -580,7 +607,7 @@ class RunHarness:
         is exactly the outcome the bandit most needs to see; an early return
         here would silently withhold it.
         """
-        admitted = False
+        admission = Admission(AdmissionKind.REJECTED)
         if result.ok:
             cell = self.grid.cell_for(result)
             if cell is not None:
@@ -591,7 +618,7 @@ class RunHarness:
                         await q.set_candidate_features(cx, candidate_id, {"cell": list(cell), "descriptors": values})
 
                     self._archive_considerations += 1
-                    admitted = self.archive.consider(
+                    admission = self.archive.consider(
                         Elite(
                             candidate_id=candidate_id,
                             norm_hash=norm_hash,
@@ -602,20 +629,30 @@ class RunHarness:
                             patch_depth=self.patch_depths.get(candidate_id, 0),
                         )
                     )
-                    if admitted:
+                    if admission:
                         self._archive_admissions += 1
+
+        # Plateau tracking: only advancing the global best counts as progress.
+        # Filling cells is useful but is exactly what a stalled search keeps
+        # doing while the frontier stays put, so counting admissions here
+        # would hide the stall this is meant to detect.
+        if admission.kind is AdmissionKind.NEW_BEST:
+            self.candidates_since_best = 0
+        else:
+            self.candidates_since_best += 1
+            self.longest_plateau = max(self.longest_plateau, self.candidates_since_best)
 
         if self.scheduler is not None and candidate_id in self._arm_of:
             arm = self._arm_of.pop(candidate_id)
             action_id = self._action_of.pop(candidate_id)
             cost = self._cost_of.pop(candidate_id)
             reference = self.cost_tracker.reference() if self.cost_tracker is not None else None
-            reward = reward_for(admitted=admitted, action_cost=cost, reference_cost=reference)
+            reward = reward_for(admission=admission, action_cost=cost, reference_cost=reference)
             self.scheduler.update(arm, reward=reward)
             async with self.graph.tx() as cx:
                 await q.set_action_reward(cx, action_id, reward)
 
-        return admitted
+        return bool(admission)
 
     def _explore_floor_triggered(self) -> bool:
         """True when EXPLORE has taken under 25% of spend so far. Read from
@@ -644,8 +681,34 @@ class RunHarness:
 
     # -- controller callbacks ------------------------------------------------
 
+    def _plateau_triggered(self) -> bool:
+        """True when the global best has not moved for `plateau_patience`
+        candidates.
+
+        Distinct from the explore floor, which is a *static* spend
+        reservation applied uniformly whether the search is racing ahead or
+        completely stuck. This one responds to the search actually stalling,
+        which is the only point at which paying for the strongest tier is
+        clearly worth it rather than a uniform tax on every candidate.
+        """
+        if self.plateau_patience is None or self.scheduler is None:
+            return False
+        return self.candidates_since_best >= self.plateau_patience
+
     def next_job(self) -> ControllerJob | None:
         if self.scheduler is not None:
+            # Checked before the explore floor: a stalled search needs the
+            # stronger intervention, and escalation already forces EXPLORE,
+            # so the floor would be satisfied by it anyway.
+            if self._plateau_triggered():
+                self.plateau_escalations += 1
+                # Reset on escalation rather than on the next improvement:
+                # otherwise every subsequent candidate stays over the
+                # threshold and the run escalates forever instead of giving
+                # the wild swing a chance to land.
+                self.candidates_since_best = 0
+                arm = Arm(Mode.EXPLORE, _strongest(self.allowed_tiers))
+                return ControllerJob(payload=ScheduledPick(arm, 1.0, forced=True, escalated=True))
             if self._explore_floor_triggered():
                 self.explore_floor_triggers += 1
                 arm = self.scheduler.select_for_mode(Mode.EXPLORE)
@@ -656,6 +719,7 @@ class RunHarness:
 
     async def generate(self, controller_job: ControllerJob) -> list[EvalJob]:
         payload = controller_job.payload
+        escalated = False
         if isinstance(payload, ScheduledPick):
             mode, tier, propensity, explore_forced = (
                 payload.arm.mode,
@@ -663,6 +727,7 @@ class RunHarness:
                 payload.propensity,
                 payload.forced,
             )
+            escalated = payload.escalated
         else:
             mode, tier, propensity, explore_forced = payload, None, None, False
 
@@ -675,7 +740,16 @@ class RunHarness:
         # already weighted toward sparse regions (frontier.context), which is
         # the existing M2 machinery the plan says to reuse here rather than
         # building a second recipe that reads Archive.underfilled() directly.
-        recipe = CellNeighbours() if diversity_forced else self.recipe
+        #
+        # An escalated pick widens the radius on top of that: the whole point
+        # of escalating is to show the model more of the space than the
+        # setting that produced the plateau did.
+        if escalated:
+            recipe: ContextRecipe = CellNeighbours(radius=2)
+        elif diversity_forced:
+            recipe = CellNeighbours()
+        else:
+            recipe = self.recipe
 
         # Captured before the await: the archive moves as other candidates
         # land, and the lineage has to name the programs this reply was
@@ -1072,6 +1146,7 @@ async def execute_run(
     verify_policy: VerifyPolicy | None = None,
     no_memo: bool = False,
     ablation_label: str | None = None,
+    plateau_patience: int | None = None,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
     scheduler_name = "bandit" if scheduler is not None else "static"
@@ -1118,6 +1193,7 @@ async def execute_run(
         verify_policy=verify_policy,
         no_memo=no_memo,
         target_metric=config.target_metric,
+        plateau_patience=plateau_patience,
     )
 
     prefix_tokens: dict[str, int] = {}
@@ -1230,6 +1306,8 @@ async def execute_run(
         failure_family_repeated_rate=failure_stats.repeated_rate,
         failed_evaluations=failure_stats.total_failed,
         graph_overhead_fraction=graph_overhead_fraction,
+        plateau_escalations=harness.plateau_escalations,
+        longest_plateau=harness.longest_plateau,
     )
 
 

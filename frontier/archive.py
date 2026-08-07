@@ -13,6 +13,7 @@ everything needed to reconstruct it (`candidate.features` + the metrics on its
 from __future__ import annotations
 
 import dataclasses
+import enum
 import uuid
 from collections.abc import Iterator
 
@@ -103,6 +104,44 @@ class Elite:
     patch_depth: int
 
 
+class AdmissionKind(enum.Enum):
+    """Why (or whether) a candidate entered the archive.
+
+    Ordered by how much the search actually gained, which is what
+    `quality_gain` turns into a number.
+    """
+
+    REJECTED = "rejected"
+    NEW_CELL = "new_cell"
+    IMPROVED_CELL = "improved_cell"
+    NEW_BEST = "new_best"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Admission:
+    """The outcome of `Archive.consider`, with the detail the bandit needs.
+
+    Truthy exactly when the candidate entered, so existing boolean call
+    sites are unaffected.
+    """
+
+    kind: AdmissionKind
+    # Improvement over the cell's previous occupant. Zero for a new cell --
+    # there was nothing to improve on, which is a different claim from "it
+    # improved by nothing".
+    delta: float = 0.0
+    # The archive's score spread when this was admitted, so `delta` can be
+    # read as a fraction of a real scale rather than an absolute.
+    span: float = 0.0
+
+    @property
+    def admitted(self) -> bool:
+        return self.kind is not AdmissionKind.REJECTED
+
+    def __bool__(self) -> bool:
+        return self.admitted
+
+
 class Archive:
     """Best candidate per cell, plus the global best.
 
@@ -121,16 +160,48 @@ class Archive:
     def _better(self, a: float, b: float) -> bool:
         return a > b if self.direction is MetricDirection.MAXIMIZE else a < b
 
-    def consider(self, elite: Elite) -> bool:
+    def consider(self, elite: Elite) -> Admission:
         """Admit `elite` if its cell is empty or it beats the incumbent.
-        Returns whether it entered or replaced."""
+
+        Returns an `Admission` rather than a bool so the caller can tell
+        *what kind* of admission happened. It stays truthy exactly when the
+        old bool was true, so `if archive.consider(...)` reads the same.
+
+        The distinction is the point: opening an empty cell and advancing
+        the global best were previously indistinguishable, which meant the
+        bandit scored a poor program landing in unexplored territory exactly
+        as highly as the best program found so far. See
+        `frontier.control.sched.quality_gain`.
+        """
         incumbent = self._cells.get(elite.cell)
-        if incumbent is None or self._better(elite.score, incumbent.score):
-            self._cells[elite.cell] = elite
-            if self._best is None or self._better(elite.score, self._best.score):
-                self._best = elite
-            return True
-        return False
+        if incumbent is not None and not self._better(elite.score, incumbent.score):
+            return Admission(AdmissionKind.REJECTED)
+
+        delta = abs(elite.score - incumbent.score) if incumbent is not None else 0.0
+        is_best = self._best is None or self._better(elite.score, self._best.score)
+
+        self._cells[elite.cell] = elite
+        if is_best:
+            self._best = elite
+
+        if is_best:
+            kind = AdmissionKind.NEW_BEST
+        elif incumbent is None:
+            kind = AdmissionKind.NEW_CELL
+        else:
+            kind = AdmissionKind.IMPROVED_CELL
+        return Admission(kind, delta=delta, span=self.score_span())
+
+    def score_span(self) -> float:
+        """Spread between the best and worst elite currently held.
+
+        The scale a per-cell improvement is judged against: a `delta` is only
+        large or small relative to how much the archive's scores differ at
+        all. Zero with fewer than two elites, which callers must read as
+        "no scale available" rather than "no spread".
+        """
+        scores = [e.score for e in self._cells.values()]
+        return max(scores) - min(scores) if len(scores) > 1 else 0.0
 
     def best(self) -> Elite | None:
         return self._best

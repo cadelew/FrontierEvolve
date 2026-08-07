@@ -205,7 +205,7 @@ def test_consider_admits_an_empty_cell():
     grid = Grid((DescriptorSpec("x", edges=(0.5,)),), scoring_stage="full")
     archive = Archive(grid, MetricDirection.MAXIMIZE)
     e = _elite((0,), 1.0)
-    assert archive.consider(e) is True
+    assert archive.consider(e)
     assert archive.at((0,)) is e
     assert len(archive) == 1
 
@@ -215,7 +215,7 @@ def test_consider_replaces_a_worse_incumbent_when_maximizing():
     archive = Archive(grid, MetricDirection.MAXIMIZE)
     archive.consider(_elite((0,), 1.0))
     better = _elite((0,), 2.0)
-    assert archive.consider(better) is True
+    assert archive.consider(better)
     assert archive.at((0,)) is better
 
 
@@ -224,7 +224,7 @@ def test_consider_rejects_a_worse_challenger_when_maximizing():
     archive = Archive(grid, MetricDirection.MAXIMIZE)
     incumbent = _elite((0,), 2.0)
     archive.consider(incumbent)
-    assert archive.consider(_elite((0,), 1.0)) is False
+    assert not archive.consider(_elite((0,), 1.0))
     assert archive.at((0,)) is incumbent
 
 
@@ -235,9 +235,9 @@ def test_minimize_direction_is_honoured():
     archive = Archive(grid, MetricDirection.MINIMIZE)
     archive.consider(_elite((0,), 5.0))
     lower = _elite((0,), 1.0)
-    assert archive.consider(lower) is True
+    assert archive.consider(lower)
     assert archive.at((0,)) is lower
-    assert archive.consider(_elite((0,), 3.0)) is False
+    assert not archive.consider(_elite((0,), 3.0))
 
 
 def test_best_tracks_the_global_optimum_across_cells():
