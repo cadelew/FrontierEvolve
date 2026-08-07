@@ -32,22 +32,59 @@ def content_store(tmp_path) -> ContentStore:
     return ContentStore(tmp_path / "cas")
 
 
+_TEST_DB_SUFFIX = "_test"
+
+
+def _derive_test_dsn(base: str) -> str:
+    """The working DSN with `_test` appended to the database name.
+
+    Tests truncate every table between cases, so they must never point at the
+    database real runs write to. They previously shared it, and a full `pytest`
+    run silently destroyed a completed live ablation matrix -- paid-for data
+    that no amount of re-running the suite could bring back.
+    """
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    params = conninfo_to_dict(base)
+    params["dbname"] = f"{params.get('dbname') or 'frontier'}{_TEST_DB_SUFFIX}"
+    return make_conninfo(**params)
+
+
+def _is_test_database(dsn: str) -> bool:
+    from psycopg.conninfo import conninfo_to_dict
+
+    return str(conninfo_to_dict(dsn).get("dbname") or "").endswith(_TEST_DB_SUFFIX)
+
+
 @pytest.fixture(scope="session")
 def dsn() -> str:
-    """A migrated database, or a skip.
+    """A migrated *test* database, or a skip.
 
-    Session-scoped: migrations run once, not per test.
+    Session-scoped: migrations run once, not per test. The database is
+    created on demand next to the working one, so a fresh clone needs no
+    setup beyond `docker compose up -d db`.
     """
     import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
 
     from frontier.graph.store import apply_migrations, default_dsn
 
-    target = default_dsn()
+    base = default_dsn()
     try:
-        with psycopg.connect(target, connect_timeout=2):
+        with psycopg.connect(base, connect_timeout=2):
             pass
     except Exception as exc:
-        pytest.skip(f"no Postgres at {target} ({type(exc).__name__}); run `docker compose up -d db`")
+        pytest.skip(f"no Postgres at {base} ({type(exc).__name__}); run `docker compose up -d db`")
+
+    target = _derive_test_dsn(base)
+    name = str(conninfo_to_dict(target)["dbname"])
+    # CREATE DATABASE cannot run inside a transaction and cannot be
+    # parameterized, hence autocommit plus a quoted identifier.
+    with psycopg.connect(base, connect_timeout=2, autocommit=True) as cx:
+        if cx.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone() is None:
+            cx.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+
     apply_migrations(target)
     return target
 
@@ -60,6 +97,12 @@ async def graph(dsn):
     rows behind to inspect.
     """
     from frontier.graph.store import GraphStore
+
+    # Belt and braces over `dsn` already being the test database: this is the
+    # one statement in the suite that can destroy real data, so it refuses to
+    # run anywhere but a database whose name says it is disposable.
+    if not _is_test_database(dsn):
+        pytest.fail(f"refusing to TRUNCATE {dsn!r}: not a *{_TEST_DB_SUFFIX} database")
 
     store = await GraphStore.connect(dsn)
     async with store.tx() as cx:
