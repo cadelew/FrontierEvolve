@@ -1071,6 +1071,7 @@ async def execute_run(
     scheduler: DiscountedUCB | None = None,
     verify_policy: VerifyPolicy | None = None,
     no_memo: bool = False,
+    ablation_label: str | None = None,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
     scheduler_name = "bandit" if scheduler is not None else "static"
@@ -1087,7 +1088,9 @@ async def execute_run(
             run_id = await q.insert_run(
                 cx,
                 task_name=task.name,
-                config=_config_json(config, allowed_tiers, stages, recipe_name, scheduler_name, no_memo),
+                config=_config_json(
+                    config, allowed_tiers, stages, recipe_name, scheduler_name, no_memo, ablation_label
+                ),
                 runtime_image=runtime_image(),
                 machine_class=machine_class,
                 harness_version=HARNESS_VERSION,
@@ -1237,6 +1240,7 @@ def _config_json(
     recipe_name: str,
     scheduler_name: str = "static",
     no_memo: bool = False,
+    ablation_label: str | None = None,
 ) -> dict[str, Any]:
     payload = dict(dataclasses.asdict(config).items())
     payload["budget_usd"] = str(config.budget_usd)
@@ -1245,6 +1249,7 @@ def _config_json(
     payload["recipe"] = recipe_name
     payload["scheduler"] = scheduler_name
     payload["no_memo"] = no_memo
+    payload["ablation_label"] = ablation_label
     return payload
 
 

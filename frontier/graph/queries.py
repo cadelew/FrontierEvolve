@@ -98,6 +98,30 @@ async def get_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> Ru
     return RunRow(**row) if row is not None else None
 
 
+async def find_finished_ablation_run(
+    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, ablation_label: str, seed: int
+) -> uuid.UUID | None:
+    """Resume support for `frontier ablate`: a (config, seed) cell that
+    already completed should not be re-run and re-billed. `status =
+    'finished'` is set exactly once, by `finish_run`, regardless of which
+    `stop_reason` ended the run -- a run interrupted mid-flight (crash,
+    kill -9) never reaches it and is correctly treated as not done."""
+    row = await (
+        await cx.execute(
+            """
+            SELECT id FROM run
+             WHERE task_name = %(task_name)s AND seed = %(seed)s
+               AND config ->> 'ablation_label' = %(ablation_label)s
+               AND status = 'finished'
+             ORDER BY started_at DESC
+             LIMIT 1
+            """,
+            {"task_name": task_name, "seed": seed, "ablation_label": ablation_label},
+        )
+    ).fetchone()
+    return row["id"] if row is not None else None
+
+
 async def add_spend(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, usd: decimal.Decimal) -> decimal.Decimal:
     """Accumulate spend and return the new total.
 
@@ -1207,3 +1231,46 @@ async def failure_family_rate(cx: psycopg.AsyncConnection[DictRow], run_id: uuid
     total = sum(r["n"] for r in rows)
     repeated = sum(r["n"] - 1 for r in rows if r["n"] > 1)
     return FailureFamilyStats(total_failed=total, distinct_signatures=len(rows), repeated=repeated)
+
+
+# -- M5: the ablation ladder ------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class AblationCellRow:
+    """One finished (config, seed) cell of `frontier ablate`'s matrix."""
+
+    run_id: uuid.UUID
+    ablation_label: str
+    seed: int
+    spent_usd: decimal.Decimal
+    stop_reason: str | None
+
+
+async def ablation_cells(cx: psycopg.AsyncConnection[DictRow], *, task_name: str) -> list[AblationCellRow]:
+    """Every finished run of `task_name` tagged with an ablation label,
+    identified via `config ->> 'ablation_label'` rather than a dedicated
+    column -- the tag is a `frontier ablate` convention, not a property the
+    schema needs to know about, the same reasoning as `recipe`/`scheduler`
+    already living in `config` JSONB."""
+    rows = await (
+        await cx.execute(
+            """
+            SELECT id, config ->> 'ablation_label' AS ablation_label, seed, spent_usd, stop_reason
+              FROM run
+             WHERE task_name = %s AND status = 'finished' AND config ->> 'ablation_label' IS NOT NULL
+             ORDER BY (config ->> 'ablation_label'), seed
+            """,
+            (task_name,),
+        )
+    ).fetchall()
+    return [
+        AblationCellRow(
+            run_id=r["id"],
+            ablation_label=r["ablation_label"],
+            seed=r["seed"],
+            spent_usd=r["spent_usd"],
+            stop_reason=r["stop_reason"],
+        )
+        for r in rows
+    ]

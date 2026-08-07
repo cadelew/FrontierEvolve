@@ -51,18 +51,18 @@ def _ok_result(**overrides) -> EvalResult:
     return EvalResult(**kwargs)
 
 
-async def _make_run(graph) -> uuid.UUID:
+async def _make_run(graph, *, config: dict | None = None, seed: int = 0) -> uuid.UUID:
     async with graph.tx() as cx:
         return await q.insert_run(
             cx,
             task_name="circle_packing",
-            config={"max_candidates": 200},
+            config=config if config is not None else {"max_candidates": 200},
             runtime_image="local:deadbeef",
             machine_class="local-dev",
             harness_version=HARNESS_VERSION,
             normalizer_version="1",
             cache_namespace="",
-            seed=0,
+            seed=seed,
             budget_usd=decimal.Decimal("5"),
         )
 
@@ -1249,3 +1249,81 @@ async def test_failure_family_rate_is_none_when_nothing_failed(graph):
         stats = await q.failure_family_rate(cx, run_id)
     assert stats.total_failed == 0
     assert stats.repeated_rate is None
+
+
+# -- M5: frontier ablate (resume lookup, cross-config summary) --------------
+
+
+async def test_find_finished_ablation_run_ignores_a_run_still_in_progress(graph):
+    run_id = await _make_run(graph, config={"ablation_label": "A"}, seed=0)
+
+    async with graph.tx() as cx:
+        found = await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=0)
+    assert found is None  # insert_run leaves status='running' -- resume must not skip this cell
+
+    async with graph.tx() as cx:
+        await q.finish_run(cx, run_id, status="finished", stop_reason="max_candidates")
+        found = await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=0)
+    assert found == run_id
+
+
+async def test_find_finished_ablation_run_scopes_by_label_and_seed(graph):
+    run_a0 = await _make_run(graph, config={"ablation_label": "A"}, seed=0)
+    run_b0 = await _make_run(graph, config={"ablation_label": "B"}, seed=0)
+    async with graph.tx() as cx:
+        await q.finish_run(cx, run_a0, status="finished", stop_reason="max_candidates")
+        await q.finish_run(cx, run_b0, status="finished", stop_reason="max_candidates")
+
+    async with graph.tx() as cx:
+        assert await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=0) == run_a0
+        assert await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="B", seed=0) == run_b0
+        # Same label, a seed that was never run -- distinct cell, must not match.
+        assert await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=1) is None
+
+
+async def test_ablation_cells_excludes_unlabelled_and_unfinished_runs(graph):
+    unlabelled = await _make_run(graph)  # an ordinary `frontier run`, no ablation tag
+    labelled_unfinished = await _make_run(graph, config={"ablation_label": "C"}, seed=0)
+    labelled_finished = await _make_run(graph, config={"ablation_label": "C"}, seed=1)
+    async with graph.tx() as cx:
+        await q.finish_run(cx, unlabelled, status="finished", stop_reason="max_candidates")
+        await q.finish_run(cx, labelled_finished, status="finished", stop_reason="max_candidates")
+
+    async with graph.tx() as cx:
+        cells = await q.ablation_cells(cx, task_name="circle_packing")
+    assert [c.run_id for c in cells] == [labelled_finished]
+    assert labelled_unfinished not in [c.run_id for c in cells]
+
+
+async def test_ablation_summarize_reads_per_config_means_from_postgres(graph):
+    from bench.tasks.circle_packing.task import SPEC
+    from frontier.ablation import summarize
+
+    run_a0 = await _make_run(graph, config={"ablation_label": "A"}, seed=0)
+    await _candidate_evaluated_at(graph, run_a0, stage=SPEC.scoring_stage, score=2.0)
+    run_a1 = await _make_run(graph, config={"ablation_label": "A"}, seed=1)
+    await _candidate_evaluated_at(graph, run_a1, stage=SPEC.scoring_stage, score=4.0)
+    run_b0 = await _make_run(graph, config={"ablation_label": "B"}, seed=0)  # finished, but never evaluated
+    async with graph.tx() as cx:
+        for run_id in (run_a0, run_a1, run_b0):
+            await q.finish_run(cx, run_id, status="finished", stop_reason="max_candidates")
+
+    rows = await summarize(graph, SPEC)
+    by_label = {r.label: r for r in rows}
+
+    assert by_label["A"].n_cells == 2
+    assert by_label["A"].mean_best_score == pytest.approx(3.0)  # mean of this run's own best: 2.0 and 4.0
+    assert by_label["B"].n_cells == 1
+    assert by_label["B"].mean_best_score is None  # no evaluation ever recorded for this cell
+
+
+async def test_ablation_summarize_omits_configs_with_no_finished_cells(graph):
+    from bench.tasks.circle_packing.task import SPEC
+    from frontier.ablation import summarize
+
+    run_id = await _make_run(graph, config={"ablation_label": "D"}, seed=0)
+    async with graph.tx() as cx:
+        await q.finish_run(cx, run_id, status="finished", stop_reason="max_candidates")
+
+    rows = await summarize(graph, SPEC)
+    assert {r.label for r in rows} == {"D"}  # A, B, C never ran -- must not appear as empty rows

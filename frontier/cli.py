@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from frontier.run import RunReport
 
 _TIER_NAMES = {t.value: t for t in Tier}
+_ABLATION_CONFIG_ORDER = ("A", "B", "C", "D")
 
 
 def _cmd_db(args: argparse.Namespace) -> int:
@@ -72,6 +73,15 @@ def _build_adapter(args: argparse.Namespace) -> Any:
     return AnthropicAdapter(max_tokens=args.max_tokens, effort=args.effort)
 
 
+def _parse_target_metric(raw: str | None) -> tuple[str, float] | None:
+    if not raw:
+        return None
+    name, _, raw_value = raw.partition("=")
+    if not name or not raw_value:
+        raise SystemExit(f"--target-metric expects NAME=VALUE, got {raw!r}")
+    return (name, float(raw_value))
+
+
 async def _run(args: argparse.Namespace) -> int:
     from bench.registry import resolve
     from frontier.context import build_recipe
@@ -87,13 +97,7 @@ async def _run(args: argparse.Namespace) -> int:
     recipe = build_recipe(args.recipe)
     scheduler = build_scheduler(args.scheduler, allowed_tiers=tiers)
     resume_run_id = uuid.UUID(args.resume) if args.resume else None
-
-    target_metric = None
-    if args.target_metric:
-        name, _, raw_value = args.target_metric.partition("=")
-        if not name or not raw_value:
-            raise SystemExit(f"--target-metric expects NAME=VALUE, got {args.target_metric!r}")
-        target_metric = (name, float(raw_value))
+    target_metric = _parse_target_metric(args.target_metric)
 
     config = RunConfig(
         task_ref=args.task,
@@ -229,9 +233,119 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
             print(f"  [{'PASS' if ok else 'FAIL'}] {name:<44} {detail}")
 
 
+async def _ablate(args: argparse.Namespace) -> int:
+    import copy
+
+    from bench.registry import resolve
+    from frontier.ablation import CONFIGS, cache_namespace_for, summarize
+    from frontier.context import build_recipe
+    from frontier.control.loop import RunConfig
+    from frontier.control.sched import build_scheduler
+    from frontier.graph import queries as q
+    from frontier.graph.store import GraphStore, default_dsn
+    from frontier.run import execute_run, seed_program
+    from frontier.store import ContentStore
+    from frontier.tasks import load_spec
+
+    task = load_spec(resolve(args.task))
+    dsn = args.dsn or default_dsn()
+    work_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-ablate"))
+    store = ContentStore(work_root / "cas")
+    target_metric = _parse_target_metric(args.target_metric)
+
+    n_cells = len(args.configs) * args.seeds
+    projected = decimal.Decimal(n_cells) * decimal.Decimal(str(args.budget_usd))
+    print(f"ablation matrix: {len(args.configs)} config(s) x {args.seeds} seed(s) = {n_cells} cell(s)")
+    print(f"projected worst-case spend: {n_cells} x ${args.budget_usd} = ${projected}")
+    # The one irreversible risk (docs/plan.md R5): refuse rather than warn.
+    if args.adapter != "fake" and not args.yes:
+        raise SystemExit(
+            "frontier ablate with a live adapter spends real money across every cell in the matrix -- "
+            "pass --yes once you mean it"
+        )
+
+    for label in args.configs:
+        cfg = CONFIGS[label]
+        tiers = frozenset(_TIER_NAMES[t] for t in cfg.tiers)
+        recipe = build_recipe(cfg.recipe)
+        # Shared across every seed of this config so the memo (config B+) has
+        # something to hit; distinct across configs so they don't leak into
+        # each other.
+        cache_namespace = cache_namespace_for(args.task, label)
+        for seed in range(args.seeds):
+            graph = await GraphStore.connect(dsn)
+            try:
+                async with graph.tx() as cx:
+                    existing = await q.find_finished_ablation_run(
+                        cx, task_name=task.name, ablation_label=label, seed=seed
+                    )
+                if existing is not None:
+                    print(f"[{label} seed={seed}] skip -- already finished as {existing}")
+                    continue
+
+                scheduler = build_scheduler(cfg.scheduler, allowed_tiers=tiers)
+                cell_args = copy.copy(args)
+                cell_args.seed = seed
+                adapter = _build_adapter(cell_args)
+                run_config = RunConfig(
+                    task_ref=args.task,
+                    seed=seed,
+                    max_candidates=args.max_candidates,
+                    budget_usd=decimal.Decimal(str(args.budget_usd)),
+                    target_metric=target_metric,
+                    sampler_concurrency=args.sampler_concurrency,
+                    evaluator_concurrency=args.evaluator_concurrency,
+                )
+                report = await execute_run(
+                    task=task,
+                    graph=graph,
+                    adapter=adapter,
+                    config=run_config,
+                    seed_source=seed_program(task),
+                    work_root=work_root,
+                    store=store,
+                    allowed_tiers=tiers,
+                    cache_namespace=cache_namespace,
+                    stages=None,
+                    recipe=recipe,
+                    skip_preflight=args.adapter != "anthropic",
+                    scheduler=scheduler,
+                    no_memo=cfg.no_memo,
+                    ablation_label=label,
+                )
+                best = f"{report.best_score:.6g}" if report.best_score is not None else "n/a"
+                print(
+                    f"[{label} seed={seed}] done -- {report.run_id} "
+                    f"stopped={report.summary.stop_reason.value} spent=${report.summary.spent_usd} best={best}"
+                )
+            finally:
+                await graph.close()
+
+    print()
+    print("-- summary (mean across seeds, from Postgres) --")
+    graph = await GraphStore.connect(dsn)
+    try:
+        rows = await summarize(graph, task)
+    finally:
+        await graph.close()
+    _print_ablation_summary(rows)
+    return 0
+
+
+def _print_ablation_summary(rows: list[Any]) -> None:
+    if not rows:
+        print("no finished ablation cells recorded for this task yet")
+        return
+    print(f"{'config':<8}{'seeds':>7}{'mean $':>10}{'best score':>14}{'verified':>12}")
+    for r in rows:
+        best = f"{r.mean_best_score:.6g}" if r.mean_best_score is not None else "n/a"
+        verified = f"{r.mean_best_verified_score:.6g}" if r.mean_best_verified_score is not None else "n/a"
+        print(f"{r.label:<8}{r.n_cells:>7}{float(r.mean_spent_usd):>10.4f}{best:>14}{verified:>12}")
+
+
 async def _report(args: argparse.Namespace) -> int:
-    if not args.recipes and not args.strategies:
-        raise SystemExit("frontier report needs a report type, e.g. --recipes or --strategies")
+    if not args.recipes and not args.strategies and not args.ablation:
+        raise SystemExit("frontier report needs a report type, e.g. --recipes, --strategies, or --ablation")
 
     from bench.registry import resolve
     from frontier.graph import queries as q
@@ -244,6 +358,10 @@ async def _report(args: argparse.Namespace) -> int:
 
     graph = await GraphStore.connect(args.dsn or default_dsn())
     try:
+        if args.ablation:
+            from frontier.ablation import summarize
+
+            ablation_rows = await summarize(graph, task)
         async with graph.tx() as cx:
             if args.recipes:
                 recipe_stats = await q.recipe_attribution(
@@ -272,6 +390,10 @@ async def _report(args: argparse.Namespace) -> int:
         if args.recipes:
             print()
         _print_strategy_stats(strategy_rows)
+    if args.ablation:
+        if args.recipes or args.strategies:
+            print()
+        _print_ablation_summary(ablation_rows)
     return 0
 
 
@@ -306,6 +428,10 @@ def _print_strategy_stats(stats: list[Any]) -> None:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     return asyncio.run(_run(args))
+
+
+def _cmd_ablate(args: argparse.Namespace) -> int:
+    return asyncio.run(_ablate(args))
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
@@ -394,6 +520,47 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.set_defaults(func=_cmd_run)
 
+    ablate = sub.add_parser(
+        "ablate",
+        help="M5's ablation ladder -- run the config x seed matrix that isolates M1/M2/M3's mechanisms",
+    )
+    ablate.add_argument("--task", default="circle_packing")
+    ablate.add_argument(
+        "--configs",
+        nargs="+",
+        default=list(_ABLATION_CONFIG_ORDER),
+        choices=list(_ABLATION_CONFIG_ORDER),
+        help="which of the four ladder rungs to run (default: all four, A B C D)",
+    )
+    ablate.add_argument("--seeds", type=int, default=3, help="number of seeds per config")
+    ablate.add_argument(
+        "--adapter",
+        default="fake",
+        choices=["fake", "anthropic"],
+        help="replay is deliberately excluded: one cassette can't meaningfully serve a matrix of distinct "
+        "(config, seed) cells",
+    )
+    ablate.add_argument("--max-candidates", type=int, default=30)
+    ablate.add_argument("--budget-usd", type=float, default=0.40, help="per-cell budget ceiling")
+    ablate.add_argument(
+        "--target-metric",
+        default=None,
+        metavar="NAME=VALUE",
+        help="shared cost-to-target bar across every cell -- the thesis's headline metric, dollars spent "
+        "before first crossing it. E.g. --target-metric total_radius=1.1",
+    )
+    ablate.add_argument("--sampler-concurrency", type=int, default=8)
+    ablate.add_argument("--evaluator-concurrency", type=int, default=4)
+    ablate.add_argument("--work-root", default=None)
+    ablate.add_argument("--max-tokens", type=int, default=2048)
+    ablate.add_argument("--effort", default="medium")
+    ablate.add_argument(
+        "--yes",
+        action="store_true",
+        help="required for any adapter other than fake -- this can spend real money across every cell",
+    )
+    ablate.set_defaults(func=_cmd_ablate)
+
     report = sub.add_parser("report", help="attribution reports over recorded runs")
     report.add_argument("--task", default="circle_packing")
     report.add_argument(
@@ -407,6 +574,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="strategy_stats -- recipe_attribution generalized to (mode, tier, recipe), the scheduler's own "
         "credit-assignment table",
+    )
+    report.add_argument(
+        "--ablation",
+        action="store_true",
+        help="cross-seed means per config letter for M5's ablation ladder -- what `frontier ablate` ran",
     )
     report.set_defaults(func=_cmd_report)
 
