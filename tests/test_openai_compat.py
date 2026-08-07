@@ -10,7 +10,7 @@ import decimal
 
 import pytest
 
-from frontier.llm.adapter import AdapterError, RateLimited, RefusalError
+from frontier.llm.adapter import AdapterError, RateLimited, RefusalError, TruncatedResponse
 from frontier.llm.openai_compat import OpenAICompatibleAdapter, provider_reported_cost, usage_from_openai
 from frontier.llm.pricing import UnknownModelError, cost_of
 from frontier.llm.prompt import PromptParts
@@ -270,3 +270,29 @@ def test_model_for_reports_the_providers_model_not_anthropics():
     TIER_MODELS here labelled every xAI action `claude-haiku-4-5`."""
     adapter = _adapter(_FakeResponse(_ok_payload()))
     assert adapter.model_for(Tier.CHEAP) == "grok-4.5"
+
+
+# -- truncation ----------------------------------------------------------------
+
+
+async def test_a_truncated_reply_is_its_own_error_not_a_silent_bad_patch():
+    """Measured on a real grok-4.5 run: 36 of 115 samples came back with
+    `<<<<<<< SEARCH` x1, `=======` x1 and `>>>>>>> REPLACE` x0, ending
+    mid-expression. The patcher rejected them as malformed, so the cause
+    (max_tokens too low) looked like a model that cannot follow the format,
+    and the calls -- the long, expensive ones -- were written off silently."""
+    payload = _ok_payload(choices=[{"finish_reason": "length", "message": {"content": "<<<<<<< SEARCH\nhalf a p"}}])
+    adapter = _adapter(_FakeResponse(payload))
+    with pytest.raises(TruncatedResponse) as excinfo:
+        await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+    assert "max_tokens" in str(excinfo.value)
+
+
+async def test_truncation_is_not_treated_as_retryable():
+    """The identical request truncates identically; retrying it just spends
+    again for the same unusable reply."""
+    payload = _ok_payload(choices=[{"finish_reason": "length", "message": {"content": "x"}}])
+    adapter = _adapter(_FakeResponse(payload))
+    with pytest.raises(AdapterError) as excinfo:
+        await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+    assert not isinstance(excinfo.value, RateLimited)

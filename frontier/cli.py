@@ -588,7 +588,14 @@ def build_parser() -> argparse.ArgumentParser:
         "regardless of the task's own determinism.",
     )
     run.add_argument("--work-root", default=None)
-    run.add_argument("--max-tokens", type=int, default=2048)
+    run.add_argument(
+        "--max-tokens",
+        type=int,
+        default=8192,
+        help="output cap per reply. Only billed for what is actually emitted, so a generous value costs "
+        "nothing and a tight one silently wastes whole calls: a model that rewrites the file rather than "
+        "editing it needs roughly 2x the program length, and a truncated patch is unusable.",
+    )
     run.add_argument("--effort", default="medium")
     run.add_argument("--assert-m1", action="store_true", help="exit non-zero if a milestone criterion fails")
     run.add_argument(
@@ -637,7 +644,7 @@ def build_parser() -> argparse.ArgumentParser:
     ablate.add_argument("--sampler-concurrency", type=int, default=8)
     ablate.add_argument("--evaluator-concurrency", type=int, default=4)
     ablate.add_argument("--work-root", default=None)
-    ablate.add_argument("--max-tokens", type=int, default=2048)
+    ablate.add_argument("--max-tokens", type=int, default=8192)
     ablate.add_argument("--effort", default="medium")
     ablate.add_argument(
         "--yes",

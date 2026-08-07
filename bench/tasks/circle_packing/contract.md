@@ -38,8 +38,39 @@ radii, and press circles into the corners.
 ## Constraints
 
 Pure Python plus the standard library. No network, no filesystem, no
-subprocesses; the evaluation sandbox denies all three. `pack` must return
-within the stage's time limit.
+subprocesses; the evaluation sandbox denies all three.
+
+## You have a compute budget, and you should spend it
+
+`pack` is given **up to 30 seconds** on the scored instance (`n = 26`), and
+5 seconds on the small screening instance (`n = 10`). Scale the work you do
+to `n` so both fit.
+
+Thirty seconds is a great deal of compute, and submissions routinely use
+under a tenth of it. That is the single most common way to leave score on
+the table. A packing that is constructed in one pass and returned
+immediately is almost never optimal — the good results come from
+*continuing to improve a solution until the time is nearly gone*.
+
+Concretely, spending the budget means things like:
+
+- **Many random restarts.** Construct dozens or hundreds of candidate
+  layouts from different seeds and keep the best. Local optima are
+  everywhere; one starting point finds one of them.
+- **Iterative refinement to convergence.** Alternate between nudging
+  centres apart and re-growing every radius to exact contact, and keep
+  iterating until the total stops improving — not for a fixed small number
+  of rounds.
+- **Numerical optimization.** Treat the centres as free variables and push
+  them with a real optimizer or a hand-rolled gradient/penalty scheme. The
+  last few percent of the objective is a numerical problem, not a matter of
+  picking a better initial arrangement.
+- **Perturb and re-solve.** Take the best packing so far, displace a few
+  circles, re-converge, and keep the result if it improved.
+
+Track elapsed time with `time.monotonic()` and stop cleanly while you still
+have margin — a submission that overruns its limit scores nothing at all,
+so leave a safety margin of a second or two rather than running to the wire.
 
 ## What good packings look like
 

@@ -29,7 +29,7 @@ import os
 import time
 from typing import Any
 
-from frontier.llm.adapter import AdapterError, Proposal, RateLimited, RefusalError
+from frontier.llm.adapter import AdapterError, Proposal, RateLimited, RefusalError, TruncatedResponse
 from frontier.llm.pricing import PRICE_TABLE_VERSION, Usage, cost_of
 from frontier.llm.prompt import PromptParts
 from frontier.llm.routing import Mode, Tier
@@ -227,6 +227,15 @@ class OpenAICompatibleAdapter:
             # its own type, so it is neither counted as a candidate nor
             # retried on a tier that will decide identically.
             raise RefusalError(f"{payload.get('model', self.models[tier])} declined this request")
+        if finish_reason == "length":
+            # Caught here rather than left for the patcher: a truncated
+            # SEARCH/REPLACE block is unusable, and discovering that at the
+            # gate makes it look like a formatting failure by the model
+            # instead of a max_tokens setting that is too low.
+            raise TruncatedResponse(
+                f"reply hit max_tokens={self.max_tokens} and stopped mid-reply; raise --max-tokens "
+                f"(models that rewrite whole files need roughly 2x the program length)"
+            )
         if not text.strip():
             raise AdapterError(f"response carried no text (finish_reason={finish_reason!r})")
 
