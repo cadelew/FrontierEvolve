@@ -88,12 +88,20 @@ async def _run(args: argparse.Namespace) -> int:
     scheduler = build_scheduler(args.scheduler, allowed_tiers=tiers)
     resume_run_id = uuid.UUID(args.resume) if args.resume else None
 
+    target_metric = None
+    if args.target_metric:
+        name, _, raw_value = args.target_metric.partition("=")
+        if not name or not raw_value:
+            raise SystemExit(f"--target-metric expects NAME=VALUE, got {args.target_metric!r}")
+        target_metric = (name, float(raw_value))
+
     config = RunConfig(
         task_ref=args.task,
         seed=args.seed,
         max_candidates=args.max_candidates,
         budget_usd=decimal.Decimal(str(args.budget_usd)),
         wall_clock_s=args.wall_clock_s,
+        target_metric=target_metric,
         sampler_concurrency=args.sampler_concurrency,
         evaluator_concurrency=args.evaluator_concurrency,
     )
@@ -149,6 +157,8 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
     print(f"memo hits    {report.cache_hits}")
     if report.best_score is not None:
         print(f"best score   {report.best_score:.6g} at {report.best_stage}")
+    if report.spent_at_target is not None:
+        print(f"target       reached at ${report.spent_at_target} ({report.candidates_at_target} candidates)")
     if report.archive_size:
         print(
             f"archive      {report.archive_size} cells occupied ({report.archive_occupancy:.1%}), recipe={report.recipe}"
@@ -308,6 +318,13 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-candidates", type=int, default=200)
     run.add_argument("--budget-usd", type=float, default=1.0, help="hard ceiling; the run stops at 100%%")
     run.add_argument("--wall-clock-s", type=float, default=None)
+    run.add_argument(
+        "--target-metric",
+        default=None,
+        metavar="NAME=VALUE",
+        help="stop (and record cost-to-target) once this metric first crosses VALUE, honouring the metric's "
+        "own MAXIMIZE/MINIMIZE direction. E.g. --target-metric total_radius=2.0",
+    )
     run.add_argument("--sampler-concurrency", type=int, default=8)
     run.add_argument("--evaluator-concurrency", type=int, default=4)
     run.add_argument(

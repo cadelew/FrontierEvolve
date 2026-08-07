@@ -20,6 +20,7 @@ import itertools
 import pathlib
 import random
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from frontier.agents.gate import Gate, SeenIndex
@@ -50,6 +51,7 @@ from frontier.llm.routing import TIER_MODELS, CircuitBreaker, Mode, StaticRouter
 from frontier.normalize import NORMALIZER_VERSION, program_hashes
 from frontier.spec import TaskSpec
 from frontier.store import ContentStore
+from frontier.types import MetricDirection
 
 # Cold start: no statistics exist, so cycle the modes rather than pretending
 # to choose. The bandit that replaces this is M3 -- and until PR4 wires it
@@ -89,6 +91,8 @@ class RunReport:
     unresolved_bandit_actions: int = 0
     explore_spend_fraction: float | None = None
     arms_missing_from_strategy_stats: int = 0
+    spent_at_target: decimal.Decimal | None = None
+    candidates_at_target: int | None = None
 
     @property
     def sampler_bound(self) -> bool:
@@ -279,6 +283,7 @@ class RunHarness:
         scheduler: DiscountedUCB | None = None,
         verify_policy: VerifyPolicy | None = None,
         no_memo: bool = False,
+        target_metric: tuple[str, float] | None = None,
     ) -> None:
         self.task = task
         self.graph = graph
@@ -371,6 +376,21 @@ class RunHarness:
         self.verify_policy = verify_policy if verify_policy is not None else ArchiveAdmissionVerifyPolicy()
         self.verified_count = 0
         self.verify_failures = 0
+
+        # M5's headline metric: dollars spent before first crossing a fixed
+        # score bar. `target_metric` mirrors RunConfig's own field so a
+        # caller sets it once; `_total_spend` is cached from add_spend's own
+        # return value in generate() rather than tracked a second time,
+        # since on_evaluated (where the crossing is actually detected) is
+        # synchronous and cannot query the database itself.
+        self.target_metric = target_metric
+        self._total_spend = decimal.Decimal(0)
+        self.spent_at_target: decimal.Decimal | None = None
+        self.candidates_at_target: int | None = None
+        # Set by execute_run once the Controller exists (RunHarness is built
+        # first). None under any caller that never wires it, e.g. seed()'s
+        # own registration path, or a caller with no interest in the target.
+        self.on_target_reached: Callable[[], None] | None = None
         if scheduler is not None and verification:
             # `Cascade.__init__`'s own docstring named this gap: "which
             # candidates deserve held-out verification is a scheduler
@@ -462,6 +482,13 @@ class RunHarness:
         await self._register_result(
             candidate_id=candidate_id, norm_hash=norm_hash, source=self.seed_source, result=result
         )
+        # _check_target is otherwise only reached via on_evaluated, which the
+        # Controller never calls for the seed -- covered here directly so a
+        # target already met by the starting program is not silently missed.
+        if result.ok:
+            metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
+            if metric is not None:
+                self._check_target(metric.name, metric.mean)
 
     async def resume(self) -> None:
         """Rebuild the in-memory state `seed()` would otherwise establish,
@@ -717,6 +744,10 @@ class RunHarness:
                 # decides next, since the money is spent either way.
                 self.cost_tracker.record(arm, proposal.cost_usd)
             spent = await q.add_spend(cx, self.run_id, proposal.cost_usd)
+            # Cached so the synchronous on_evaluated callback -- which cannot
+            # reach the database itself -- can read "total spend so far"
+            # without a second, duplicate running total kept only in memory.
+            self._total_spend = spent
             await q.complete_action(
                 cx,
                 action_id,
@@ -925,6 +956,8 @@ class RunHarness:
         if result.ok:
             metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
             self.last_feedback = EvalFeedback(stage=self.scoring_stage, score=metric.mean if metric else None)
+            if metric is not None:
+                self._check_target(metric.name, metric.mean)
             return
 
         failure = result.terminal_failure
@@ -935,6 +968,31 @@ class RunHarness:
                 stage=result.reached,
                 program_output=failure.stdout_head or None,
             )
+
+    def _check_target(self, metric_name: str, value: float) -> None:
+        """M5's headline metric: dollars spent before first crossing a fixed
+        score bar. Captured at the moment of crossing, not derived from final
+        state afterward -- a run that later regresses past the bar still
+        recorded when it got there first.
+
+        Synchronous and DB-free by construction: `spent_at_target` reads
+        `_total_spend`, cached in `generate()` from `add_spend`'s own return
+        value, and `candidates_at_target` reads `len(self.gate.seen)`, both
+        already in memory. `on_evaluated` cannot await a query itself.
+        """
+        if self.target_metric is None or self.spent_at_target is not None:
+            return
+        name, threshold = self.target_metric
+        if name != metric_name:
+            return
+        direction = self.task.metric_direction(name)
+        reached = value >= threshold if direction is MetricDirection.MAXIMIZE else value <= threshold
+        if not reached:
+            return
+        self.spent_at_target = self._total_spend
+        self.candidates_at_target = len(self.gate.seen)
+        if self.on_target_reached is not None:
+            self.on_target_reached()
 
     async def spend(self) -> decimal.Decimal:
         async with self.graph.tx() as cx:
@@ -1051,6 +1109,7 @@ async def execute_run(
         scheduler=scheduler,
         verify_policy=verify_policy,
         no_memo=no_memo,
+        target_metric=config.target_metric,
     )
 
     prefix_tokens: dict[str, int] = {}
@@ -1072,6 +1131,16 @@ async def execute_run(
         on_evaluated=harness.on_evaluated,
         install_signal_handlers=install_signal_handlers,
     )
+    # Set after construction (RunHarness exists before Controller does) --
+    # the one wiring StopReason.TARGET_REACHED was missing since M1 declared
+    # it. note_target_reached is a plain flag flip, so this needs no
+    # database access on either side of the call.
+    harness.on_target_reached = controller.note_target_reached
+    if harness.spent_at_target is not None:
+        # The seed itself already met the target, checked before the
+        # Controller existed to be told -- tell it now so the run doesn't
+        # spend anything further chasing a bar already cleared.
+        controller.note_target_reached()
     summary = await controller.run()
 
     metric = task.metrics[0].name
@@ -1135,6 +1204,8 @@ async def execute_run(
         unresolved_bandit_actions=bandit.unresolved,
         explore_spend_fraction=bandit.explore_spend_fraction,
         arms_missing_from_strategy_stats=missing_arms,
+        spent_at_target=harness.spent_at_target,
+        candidates_at_target=harness.candidates_at_target,
     )
 
 

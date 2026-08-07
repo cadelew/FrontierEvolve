@@ -104,6 +104,86 @@ async def test_no_memo_prevents_cross_run_reuse_even_in_a_shared_namespace(graph
     assert second.cache_hits == 0, "a no-memo run must never read back what an earlier one wrote"
 
 
+async def test_target_metric_already_met_by_the_seed_stops_before_any_spend(graph, tmp_path):
+    """M5's headline metric: dollars spent before first crossing a fixed
+    score bar. The seed's own grid packing at n=10 is r = min(1/8, 1/6) =
+    0.125 per circle, total_radius = 1.25 -- a target comfortably below
+    that must be recognised as already met, before generate() ever runs,
+    since on_evaluated (the ordinary path) is never called for the seed.
+    """
+    report = await _run(
+        graph,
+        tmp_path,
+        config=_config(target_metric=("total_radius", 1.0)),
+    )
+    assert report.summary.stop_reason is StopReason.TARGET_REACHED
+    assert report.spent_at_target == decimal.Decimal(0)
+    assert report.candidates_at_target == 1
+    assert report.summary.spent_usd == decimal.Decimal(0), "no generation should have run at all"
+
+
+async def test_target_metric_stays_unset_when_never_reached(graph, tmp_path):
+    report = await _run(
+        graph,
+        tmp_path,
+        config=_config(target_metric=("total_radius", 100.0)),
+    )
+    assert report.summary.stop_reason is not StopReason.TARGET_REACHED
+    assert report.spent_at_target is None
+    assert report.candidates_at_target is None
+
+
+async def test_target_metric_honours_minimize_direction(graph, tmp_path):
+    """circle_packing's own metric is MAXIMIZE-only, so this overrides the
+    task's metric direction to exercise the other branch directly against a
+    real RunHarness -- _check_target must treat "at or below the bar" as
+    reached for a MINIMIZE metric, the opposite sense from MAXIMIZE."""
+    import dataclasses
+    import uuid
+
+    from frontier.eval.key import HARNESS_VERSION
+    from frontier.graph import queries as q
+    from frontier.normalize import NORMALIZER_VERSION
+    from frontier.run import RunHarness
+    from frontier.spec import MetricSpec
+    from frontier.types import MetricDirection
+
+    minimizing_task = dataclasses.replace(SPEC, metrics=(MetricSpec("total_radius", MetricDirection.MINIMIZE),))
+    async with graph.tx() as cx:
+        run_id = await q.insert_run(
+            cx,
+            task_name=minimizing_task.name,
+            config={},
+            runtime_image="local:test",
+            machine_class="fake",
+            harness_version=HARNESS_VERSION,
+            normalizer_version=NORMALIZER_VERSION,
+            cache_namespace="",
+            seed=0,
+            budget_usd=decimal.Decimal("1"),
+        )
+    harness = RunHarness(
+        task=minimizing_task,
+        graph=graph,
+        adapter=MutatingAdapter(seed=0),
+        run_id=run_id,
+        seed_source=seed_program(minimizing_task),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=_CHEAP,
+        stages=("s0_import",),
+        target_metric=("total_radius", 2.0),
+    )
+    harness.gate.seen.add(f"sha256:{uuid.uuid4().hex}", f"ast1:{uuid.uuid4().hex}")  # so candidates_at_target != 0
+
+    harness._check_target("total_radius", 3.0)  # above the bar -- not reached for MINIMIZE
+    assert harness.spent_at_target is None
+
+    harness._check_target("total_radius", 1.5)  # at or below the bar -- reached
+    assert harness.spent_at_target is not None
+    assert harness.candidates_at_target == 1
+
+
 async def test_the_budget_is_a_hard_stop(graph, tmp_path):
     report = await _run(
         graph,
