@@ -1,0 +1,207 @@
+"""The OpenAI-compatible adapter, against a fake transport.
+
+No network: `client=` takes anything with an async `post`, so the request
+shape, the usage mapping and the error classification are all assertable
+without a key or a provider. The usage mapping is the part most worth
+pinning -- getting it wrong bills silently rather than failing.
+"""
+
+import decimal
+
+import pytest
+
+from frontier.llm.adapter import AdapterError, RateLimited, RefusalError
+from frontier.llm.openai_compat import OpenAICompatibleAdapter, usage_from_openai
+from frontier.llm.pricing import UnknownModelError, cost_of
+from frontier.llm.prompt import PromptParts
+from frontier.llm.routing import Mode, Tier
+
+PARTS = PromptParts(stable=("system rules",), volatile=("the program",))
+
+
+class _FakeResponse:
+    def __init__(self, payload, status_code=200, text="", headers=None):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not json")
+        return self._payload
+
+
+class _FakeClient:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    async def post(self, url, json, headers):
+        self.calls.append({"url": url, "json": json, "headers": headers})
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+
+def _ok_payload(**overrides):
+    payload = {
+        "model": "grok-4.5",
+        "choices": [{"finish_reason": "stop", "message": {"content": "SEARCH/REPLACE block"}}],
+        "usage": {"prompt_tokens": 1000, "completion_tokens": 200},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _adapter(response, **kw):
+    return OpenAICompatibleAdapter(model="grok-4.5", provider="xai", client=_FakeClient(response), **kw)
+
+
+# -- usage mapping: the double-billing trap ------------------------------------
+
+
+def test_cached_tokens_are_subtracted_from_the_fresh_input_count():
+    """`cached_tokens` is a *subset* of `prompt_tokens` in the OpenAI shape,
+    unlike Anthropic's disjoint counts. Passing it through unchanged would
+    bill the cached portion twice."""
+    usage = usage_from_openai(
+        {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 800}}
+    )
+    assert usage.input_tokens == 200
+    assert usage.cache_read_input_tokens == 800
+    assert usage.input_tokens + usage.cache_read_input_tokens == 1000
+
+
+def test_usage_maps_cleanly_with_no_cache_details():
+    usage = usage_from_openai({"prompt_tokens": 300, "completion_tokens": 40})
+    assert usage.input_tokens == 300
+    assert usage.cache_read_input_tokens == 0
+    assert usage.output_tokens == 40
+
+
+def test_usage_never_goes_negative_on_an_inconsistent_provider():
+    """More cached than total is the provider being wrong; a negative token
+    count would flow into cost_of and produce a negative cost, which is a
+    worse failure than being slightly off."""
+    usage = usage_from_openai(
+        {"prompt_tokens": 100, "completion_tokens": 10, "prompt_tokens_details": {"cached_tokens": 500}}
+    )
+    assert usage.input_tokens == 0
+    assert usage.cache_read_input_tokens == 100
+
+
+def test_a_cached_request_costs_less_than_an_uncached_one():
+    fresh = usage_from_openai({"prompt_tokens": 1000, "completion_tokens": 100})
+    cached = usage_from_openai(
+        {"prompt_tokens": 1000, "completion_tokens": 100, "prompt_tokens_details": {"cached_tokens": 900}}
+    )
+    assert cost_of("grok-4.5", cached) < cost_of("grok-4.5", fresh)
+
+
+# -- pricing guards ------------------------------------------------------------
+
+
+def test_grok_uses_its_own_cache_read_multiplier_not_anthropics():
+    """xAI charges $0.50 against $2.00 fresh (0.25), where Anthropic charges
+    0.10. Using Anthropic's number here would under-report every cached
+    request."""
+    usage = usage_from_openai(
+        {"prompt_tokens": 100_000, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 100_000}}
+    )
+    # 100k * $2.00 * 0.25 / 1e6. At Anthropic's 0.10 this would read $0.02,
+    # so the assertion distinguishes the two multipliers rather than merely
+    # confirming a number.
+    assert cost_of("grok-4.5", usage) == decimal.Decimal("0.050000")
+
+
+def test_a_long_context_request_refuses_rather_than_underbilling():
+    """xAI doubles both rates at 200k tokens and PRICES cannot express that,
+    so the run must fail loudly instead of quietly billing at half rate."""
+    usage = usage_from_openai({"prompt_tokens": 250_000, "completion_tokens": 10})
+    with pytest.raises(UnknownModelError, match="differ above"):
+        cost_of("grok-4.5", usage)
+
+
+# -- request shape -------------------------------------------------------------
+
+
+def test_the_stable_prefix_leads_so_automatic_caching_can_hit():
+    adapter = _adapter(_FakeResponse(_ok_payload()))
+    body = adapter.body_for(parts=PARTS, tier=Tier.CHEAP)
+    assert body["messages"][0]["role"] == "system"
+    assert body["messages"][0]["content"] == "system rules"
+    assert body["messages"][1]["content"] == "the program"
+    assert body["model"] == "grok-4.5"
+
+
+def test_a_single_model_covers_every_tier():
+    """Not a degenerate case: it turns the bandit into a pure mode selector."""
+    adapter = _adapter(_FakeResponse(_ok_payload()))
+    assert {adapter.body_for(parts=PARTS, tier=t)["model"] for t in Tier} == {"grok-4.5"}
+
+
+async def test_a_successful_proposal_carries_cost_and_hashes():
+    client = _FakeClient(_FakeResponse(_ok_payload(), headers={"x-request-id": "req-1"}))
+    adapter = OpenAICompatibleAdapter(model="grok-4.5", provider="xai", client=client)
+    proposal = await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+
+    assert proposal.text == "SEARCH/REPLACE block"
+    assert proposal.model == "grok-4.5"
+    assert proposal.cost_usd > 0
+    assert proposal.request_id == "req-1"
+    assert proposal.prompt_hash and proposal.response_hash
+    assert client.calls[0]["url"] == "https://api.x.ai/v1/chat/completions"
+    assert client.calls[0]["headers"]["Authorization"].startswith("Bearer ")
+
+
+# -- error classification ------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+async def test_retryable_statuses_raise_rate_limited(status):
+    adapter = _adapter(_FakeResponse(None, status_code=status, text="slow down"))
+    with pytest.raises(RateLimited):
+        await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+
+
+async def test_a_bad_request_is_not_retryable():
+    """A 400 will fail identically next time; treating it as rate limiting
+    would spin the sampler against a broken request."""
+    adapter = _adapter(_FakeResponse(None, status_code=400, text="bad model"))
+    with pytest.raises(AdapterError) as excinfo:
+        await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+    assert not isinstance(excinfo.value, RateLimited)
+
+
+async def test_a_content_filter_is_a_refusal_not_an_error():
+    payload = _ok_payload(choices=[{"finish_reason": "content_filter", "message": {"content": ""}}])
+    adapter = _adapter(_FakeResponse(payload))
+    with pytest.raises(RefusalError):
+        await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+
+
+async def test_a_connection_failure_is_retryable():
+    adapter = _adapter(ConnectionError("dns"))
+    with pytest.raises(RateLimited):
+        await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+
+
+async def test_an_empty_completion_is_an_error_not_a_silent_empty_candidate():
+    payload = _ok_payload(choices=[{"finish_reason": "length", "message": {"content": "   "}}])
+    adapter = _adapter(_FakeResponse(payload))
+    with pytest.raises(AdapterError):
+        await adapter.propose(parts=PARTS, mode=Mode.REFINE, tier=Tier.CHEAP)
+
+
+# -- construction --------------------------------------------------------------
+
+
+def test_an_unknown_provider_names_the_known_ones():
+    with pytest.raises(ValueError, match="unknown provider"):
+        OpenAICompatibleAdapter(model="m", provider="nope", client=object())
+
+
+def test_a_missing_model_is_refused():
+    with pytest.raises(ValueError, match="`model` or `models`"):
+        OpenAICompatibleAdapter(provider="xai", client=object())

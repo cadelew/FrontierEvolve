@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import decimal
+import os
 import pathlib
 import sys
 import tempfile
@@ -68,9 +69,26 @@ def _build_adapter(args: argparse.Namespace) -> Any:
         return ReplayAdapter(args.cassette)
 
     _load_dotenv()
-    from frontier.llm.adapter import AnthropicAdapter
+    if args.adapter == "anthropic":
+        from frontier.llm.adapter import AnthropicAdapter
 
-    return AnthropicAdapter(max_tokens=args.max_tokens, effort=args.effort)
+        return AnthropicAdapter(max_tokens=args.max_tokens, effort=args.effort)
+
+    from frontier.llm.openai_compat import PROVIDER_KEY_ENVS, OpenAICompatibleAdapter
+
+    if not args.model:
+        raise SystemExit(f"--adapter {args.adapter} needs --model (e.g. --model grok-4.5)")
+    if not os.environ.get(PROVIDER_KEY_ENVS.get(args.adapter, "")):
+        raise SystemExit(
+            f"--adapter {args.adapter} needs {PROVIDER_KEY_ENVS.get(args.adapter)} set "
+            "(a .env file in the working directory is read automatically)"
+        )
+    return OpenAICompatibleAdapter(
+        provider=args.adapter,
+        model=args.model,
+        base_url=args.base_url,
+        max_tokens=args.max_tokens,
+    )
 
 
 def _parse_target_metric(raw: str | None) -> tuple[str, float] | None:
@@ -520,7 +538,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="which model tiers may be used. Defaults to cheap only: tier choice is a spending decision, "
         "so the expensive ones are opt-in rather than opt-out.",
     )
-    run.add_argument("--adapter", default="fake", choices=["fake", "replay", "anthropic"])
+    run.add_argument(
+        "--adapter",
+        default="fake",
+        choices=["fake", "replay", "anthropic", "xai", "moonshot", "deepseek", "openrouter"],
+        help="anthropic uses its own SDK and explicit prompt caching; the rest speak OpenAI-compatible\n"
+        "/chat/completions and need --model plus that provider's API key in the environment.",
+    )
+    run.add_argument("--model", default=None, help="model id for an OpenAI-compatible adapter, e.g. grok-4.5")
+    run.add_argument("--base-url", default=None, help="override the provider's default API base URL")
     run.add_argument("--cassette", default=None)
     run.add_argument("--cache-namespace", default="")
     run.add_argument("--stages", nargs="*", default=None)

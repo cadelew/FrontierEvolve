@@ -31,6 +31,15 @@ class Prices:
 
     input: decimal.Decimal
     output: decimal.Decimal
+    # What a cache read costs as a fraction of the fresh input price.
+    # Anthropic's 0.10 is the default; other providers differ and quoting
+    # their number here is the difference between a budget governor that
+    # tracks reality and one that flatters it.
+    cache_read_multiplier: decimal.Decimal = _CACHE_READ_MULTIPLIER
+    # Some providers charge more above a context threshold (xAI doubles at
+    # 200k). `cost_of` refuses rather than silently under-counting when a
+    # request crosses it. None means no such tier.
+    long_context_threshold: int | None = None
 
 
 PRICES: dict[str, Prices] = {
@@ -40,6 +49,17 @@ PRICES: dict[str, Prices] = {
     # over-estimating spend fails safe and under-estimating does not.
     "claude-sonnet-5": Prices(input=decimal.Decimal("3.00"), output=decimal.Decimal("15.00")),
     "claude-haiku-4-5": Prices(input=decimal.Decimal("1.00"), output=decimal.Decimal("5.00")),
+    # xAI, from https://docs.x.ai/docs/models. Cached input is $0.50 against
+    # $2.00 fresh, so the cache-read multiplier is 0.25 rather than
+    # Anthropic's 0.10. Both prices double at 200k tokens, which this table
+    # cannot express -- hence the threshold, which makes the run fail loudly
+    # instead of under-reporting.
+    "grok-4.5": Prices(
+        input=decimal.Decimal("2.00"),
+        output=decimal.Decimal("6.00"),
+        cache_read_multiplier=decimal.Decimal("0.25"),
+        long_context_threshold=200_000,
+    ),
 }
 
 
@@ -95,9 +115,18 @@ def cost_of(model: str, usage: Usage) -> decimal.Decimal:
             f"no price for model {model!r}; add it to PRICES rather than letting its cost read as zero"
         ) from None
 
+    if prices.long_context_threshold is not None:
+        billed_input = usage.input_tokens + usage.cache_creation_input_tokens + usage.cache_read_input_tokens
+        if billed_input >= prices.long_context_threshold:
+            raise UnknownModelError(
+                f"{model!r} prices differ above {prices.long_context_threshold} input tokens and this "
+                f"request used {billed_input}; add the long-context rate to PRICES rather than "
+                "billing it at the short-context one"
+            )
+
     fresh_input = decimal.Decimal(usage.input_tokens) * prices.input
     cache_write = decimal.Decimal(usage.cache_creation_input_tokens) * prices.input * _CACHE_WRITE_MULTIPLIER
-    cache_read = decimal.Decimal(usage.cache_read_input_tokens) * prices.input * _CACHE_READ_MULTIPLIER
+    cache_read = decimal.Decimal(usage.cache_read_input_tokens) * prices.input * prices.cache_read_multiplier
     output = decimal.Decimal(usage.output_tokens) * prices.output
 
     return ((fresh_input + cache_write + cache_read + output) / _MILLION).quantize(decimal.Decimal("0.000001"))
