@@ -58,6 +58,16 @@ def cache_namespace_for(task_ref: str, label: str) -> str:
     return f"ablate:{task_ref}:{label}"
 
 
+def machine_class_for(adapter: str) -> str:
+    """A free (fake-adapter) validation matrix and a live one deliberately
+    share task, labels, and seed range -- the same command validates for
+    free and then runs for real. machine_class is what keeps their cells
+    from colliding on resume and their results from being averaged
+    together; see find_finished_ablation_run's docstring for the failure
+    this prevents."""
+    return "ablate-fake" if adapter == "fake" else "ablate-live"
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class AblationSummaryRow:
     label: str
@@ -67,7 +77,7 @@ class AblationSummaryRow:
     mean_best_verified_score: float | None
 
 
-async def summarize(graph: GraphStore, task: TaskSpec) -> list[AblationSummaryRow]:
+async def summarize(graph: GraphStore, task: TaskSpec, *, machine_class: str) -> list[AblationSummaryRow]:
     """Cross-seed, per-config means, read straight from Postgres -- not from
     any in-memory state, so this works identically whether the cells behind
     it ran in this process or across a dozen resumed `frontier ablate`
@@ -75,13 +85,17 @@ async def summarize(graph: GraphStore, task: TaskSpec) -> list[AblationSummaryRo
     via `best_verified_score()`, which is stage-scoped rather than
     verification-specific: passing the task's own scoring stage reads the
     same number `RunHarness.best_score` tracked in memory during the run.
+
+    `machine_class` selects which matrix to summarize -- a fake-adapter
+    validation run and a live run can share every other identifier
+    (task, labels, seeds), and must never be averaged together.
     """
     metric = task.metrics[0].name
     direction = task.metric_direction(metric)
     verification_stages = tuple(s.name for s in task.stages if s.verification)
 
     async with graph.tx() as cx:
-        cells = await q.ablation_cells(cx, task_name=task.name)
+        cells = await q.ablation_cells(cx, task_name=task.name, machine_class=machine_class)
         by_label: dict[str, list[q.AblationCellRow]] = collections.defaultdict(list)
         for cell in cells:
             by_label[cell.ablation_label].append(cell)

@@ -99,24 +99,35 @@ async def get_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> Ru
 
 
 async def find_finished_ablation_run(
-    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, ablation_label: str, seed: int
+    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, ablation_label: str, seed: int, machine_class: str
 ) -> uuid.UUID | None:
     """Resume support for `frontier ablate`: a (config, seed) cell that
     already completed should not be re-run and re-billed. `status =
     'finished'` is set exactly once, by `finish_run`, regardless of which
     `stop_reason` ended the run -- a run interrupted mid-flight (crash,
-    kill -9) never reaches it and is correctly treated as not done."""
+    kill -9) never reaches it and is correctly treated as not done.
+
+    Also scoped by `machine_class`: a free harness-validation matrix on the
+    fake adapter and a live matrix on the real one use the same task,
+    labels, and seed range on purpose (so the same command validates and
+    then runs for real). Without this, a live run would see the free
+    matrix's already-finished cells and silently skip every one of them --
+    spending nothing and reporting fake data as if it were real. `frontier
+    ablate` gives fake and live matrices distinct machine_class values for
+    exactly this reason.
+    """
     row = await (
         await cx.execute(
             """
             SELECT id FROM run
              WHERE task_name = %(task_name)s AND seed = %(seed)s
                AND config ->> 'ablation_label' = %(ablation_label)s
+               AND machine_class = %(machine_class)s
                AND status = 'finished'
              ORDER BY started_at DESC
              LIMIT 1
             """,
-            {"task_name": task_name, "seed": seed, "ablation_label": ablation_label},
+            {"task_name": task_name, "seed": seed, "ablation_label": ablation_label, "machine_class": machine_class},
         )
     ).fetchone()
     return row["id"] if row is not None else None
@@ -1247,21 +1258,30 @@ class AblationCellRow:
     stop_reason: str | None
 
 
-async def ablation_cells(cx: psycopg.AsyncConnection[DictRow], *, task_name: str) -> list[AblationCellRow]:
+async def ablation_cells(
+    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, machine_class: str
+) -> list[AblationCellRow]:
     """Every finished run of `task_name` tagged with an ablation label,
     identified via `config ->> 'ablation_label'` rather than a dedicated
     column -- the tag is a `frontier ablate` convention, not a property the
     schema needs to know about, the same reasoning as `recipe`/`scheduler`
-    already living in `config` JSONB."""
+    already living in `config` JSONB.
+
+    Scoped by `machine_class` for the same reason `find_finished_ablation_run`
+    is: a fake-adapter validation matrix and a live one share every other
+    identifier on purpose, and averaging them together would silently blend
+    free harness-validation data into the real cross-seed comparison.
+    """
     rows = await (
         await cx.execute(
             """
             SELECT id, config ->> 'ablation_label' AS ablation_label, seed, spent_usd, stop_reason
               FROM run
-             WHERE task_name = %s AND status = 'finished' AND config ->> 'ablation_label' IS NOT NULL
+             WHERE task_name = %(task_name)s AND machine_class = %(machine_class)s
+               AND status = 'finished' AND config ->> 'ablation_label' IS NOT NULL
              ORDER BY (config ->> 'ablation_label'), seed
             """,
-            (task_name,),
+            {"task_name": task_name, "machine_class": machine_class},
         )
     ).fetchall()
     return [

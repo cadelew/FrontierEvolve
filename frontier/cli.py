@@ -237,7 +237,7 @@ async def _ablate(args: argparse.Namespace) -> int:
     import copy
 
     from bench.registry import resolve
-    from frontier.ablation import CONFIGS, cache_namespace_for, summarize
+    from frontier.ablation import CONFIGS, cache_namespace_for, machine_class_for, summarize
     from frontier.context import build_recipe
     from frontier.control.loop import RunConfig
     from frontier.control.sched import build_scheduler
@@ -253,6 +253,10 @@ async def _ablate(args: argparse.Namespace) -> int:
     work_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-ablate"))
     store = ContentStore(work_root / "cas")
     target_metric = _parse_target_metric(args.target_metric)
+    # A free (fake-adapter) matrix and a live one share task, labels, and
+    # seed range on purpose -- this is what keeps their cells from
+    # colliding on resume and their results from being averaged together.
+    machine_class = machine_class_for(args.adapter)
 
     n_cells = len(args.configs) * args.seeds
     projected = decimal.Decimal(n_cells) * decimal.Decimal(str(args.budget_usd))
@@ -278,7 +282,7 @@ async def _ablate(args: argparse.Namespace) -> int:
             try:
                 async with graph.tx() as cx:
                     existing = await q.find_finished_ablation_run(
-                        cx, task_name=task.name, ablation_label=label, seed=seed
+                        cx, task_name=task.name, ablation_label=label, seed=seed, machine_class=machine_class
                     )
                 if existing is not None:
                     print(f"[{label} seed={seed}] skip -- already finished as {existing}")
@@ -307,6 +311,7 @@ async def _ablate(args: argparse.Namespace) -> int:
                     store=store,
                     allowed_tiers=tiers,
                     cache_namespace=cache_namespace,
+                    machine_class=machine_class,
                     stages=None,
                     recipe=recipe,
                     skip_preflight=args.adapter != "anthropic",
@@ -327,10 +332,10 @@ async def _ablate(args: argparse.Namespace) -> int:
                 await graph.close()
 
     print()
-    print("-- summary (mean across seeds, from Postgres) --")
+    print(f"-- summary (mean across seeds, from Postgres, machine_class={machine_class}) --")
     graph = await GraphStore.connect(dsn)
     try:
-        rows = await summarize(graph, task)
+        rows = await summarize(graph, task, machine_class=machine_class)
     finally:
         await graph.close()
     _print_ablation_summary(rows)
@@ -366,7 +371,7 @@ async def _report(args: argparse.Namespace) -> int:
         if args.ablation:
             from frontier.ablation import summarize
 
-            ablation_rows = await summarize(graph, task)
+            ablation_rows = await summarize(graph, task, machine_class=args.machine_class)
         async with graph.tx() as cx:
             if args.recipes:
                 recipe_stats = await q.recipe_attribution(
@@ -591,6 +596,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--ablation",
         action="store_true",
         help="cross-seed means per config letter for M5's ablation ladder -- what `frontier ablate` ran",
+    )
+    report.add_argument(
+        "--machine-class",
+        default="ablate-live",
+        help="which `frontier ablate` matrix to summarize -- ablate-live (default) is the real one; "
+        "ablate-fake is the free harness-validation matrix. They are never averaged together.",
     )
     report.set_defaults(func=_cmd_report)
 

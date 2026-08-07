@@ -51,14 +51,14 @@ def _ok_result(**overrides) -> EvalResult:
     return EvalResult(**kwargs)
 
 
-async def _make_run(graph, *, config: dict | None = None, seed: int = 0) -> uuid.UUID:
+async def _make_run(graph, *, config: dict | None = None, seed: int = 0, machine_class: str = "local-dev") -> uuid.UUID:
     async with graph.tx() as cx:
         return await q.insert_run(
             cx,
             task_name="circle_packing",
             config=config if config is not None else {"max_candidates": 200},
             runtime_image="local:deadbeef",
-            machine_class="local-dev",
+            machine_class=machine_class,
             harness_version=HARNESS_VERSION,
             normalizer_version="1",
             cache_namespace="",
@@ -1254,61 +1254,98 @@ async def test_failure_family_rate_is_none_when_nothing_failed(graph):
 # -- M5: frontier ablate (resume lookup, cross-config summary) --------------
 
 
+_ABLATE_MC = "ablate-fake"  # arbitrary but consistent stand-in for machine_class_for()'s output
+
+
 async def test_find_finished_ablation_run_ignores_a_run_still_in_progress(graph):
-    run_id = await _make_run(graph, config={"ablation_label": "A"}, seed=0)
+    run_id = await _make_run(graph, config={"ablation_label": "A"}, seed=0, machine_class=_ABLATE_MC)
 
     async with graph.tx() as cx:
-        found = await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=0)
+        found = await q.find_finished_ablation_run(
+            cx, task_name="circle_packing", ablation_label="A", seed=0, machine_class=_ABLATE_MC
+        )
     assert found is None  # insert_run leaves status='running' -- resume must not skip this cell
 
     async with graph.tx() as cx:
         await q.finish_run(cx, run_id, status="finished", stop_reason="max_candidates")
-        found = await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=0)
+        found = await q.find_finished_ablation_run(
+            cx, task_name="circle_packing", ablation_label="A", seed=0, machine_class=_ABLATE_MC
+        )
     assert found == run_id
 
 
 async def test_find_finished_ablation_run_scopes_by_label_and_seed(graph):
-    run_a0 = await _make_run(graph, config={"ablation_label": "A"}, seed=0)
-    run_b0 = await _make_run(graph, config={"ablation_label": "B"}, seed=0)
+    run_a0 = await _make_run(graph, config={"ablation_label": "A"}, seed=0, machine_class=_ABLATE_MC)
+    run_b0 = await _make_run(graph, config={"ablation_label": "B"}, seed=0, machine_class=_ABLATE_MC)
     async with graph.tx() as cx:
         await q.finish_run(cx, run_a0, status="finished", stop_reason="max_candidates")
         await q.finish_run(cx, run_b0, status="finished", stop_reason="max_candidates")
 
     async with graph.tx() as cx:
-        assert await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=0) == run_a0
-        assert await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="B", seed=0) == run_b0
+        found_a = await q.find_finished_ablation_run(
+            cx, task_name="circle_packing", ablation_label="A", seed=0, machine_class=_ABLATE_MC
+        )
+        found_b = await q.find_finished_ablation_run(
+            cx, task_name="circle_packing", ablation_label="B", seed=0, machine_class=_ABLATE_MC
+        )
         # Same label, a seed that was never run -- distinct cell, must not match.
-        assert await q.find_finished_ablation_run(cx, task_name="circle_packing", ablation_label="A", seed=1) is None
+        found_other_seed = await q.find_finished_ablation_run(
+            cx, task_name="circle_packing", ablation_label="A", seed=1, machine_class=_ABLATE_MC
+        )
+    assert found_a == run_a0
+    assert found_b == run_b0
+    assert found_other_seed is None
 
 
-async def test_ablation_cells_excludes_unlabelled_and_unfinished_runs(graph):
-    unlabelled = await _make_run(graph)  # an ordinary `frontier run`, no ablation tag
-    labelled_unfinished = await _make_run(graph, config={"ablation_label": "C"}, seed=0)
-    labelled_finished = await _make_run(graph, config={"ablation_label": "C"}, seed=1)
+async def test_find_finished_ablation_run_does_not_cross_machine_classes(graph):
+    """A free (fake-adapter) matrix and a live one deliberately share task,
+    label, and seed -- machine_class is what stops a live run from seeing
+    the free matrix's cells as already finished and silently skipping all
+    of them for zero spend."""
+    fake_run = await _make_run(graph, config={"ablation_label": "A"}, seed=0, machine_class="ablate-fake")
+    async with graph.tx() as cx:
+        await q.finish_run(cx, fake_run, status="finished", stop_reason="max_candidates")
+
+    async with graph.tx() as cx:
+        found = await q.find_finished_ablation_run(
+            cx, task_name="circle_packing", ablation_label="A", seed=0, machine_class="ablate-live"
+        )
+    assert found is None
+
+
+async def test_ablation_cells_excludes_unlabelled_unfinished_and_other_machine_classes(graph):
+    unlabelled = await _make_run(graph, machine_class=_ABLATE_MC)  # an ordinary `frontier run`, no ablation tag
+    labelled_unfinished = await _make_run(graph, config={"ablation_label": "C"}, seed=0, machine_class=_ABLATE_MC)
+    labelled_finished = await _make_run(graph, config={"ablation_label": "C"}, seed=1, machine_class=_ABLATE_MC)
+    other_machine_class = await _make_run(graph, config={"ablation_label": "C"}, seed=2, machine_class="ablate-live")
     async with graph.tx() as cx:
         await q.finish_run(cx, unlabelled, status="finished", stop_reason="max_candidates")
         await q.finish_run(cx, labelled_finished, status="finished", stop_reason="max_candidates")
+        await q.finish_run(cx, other_machine_class, status="finished", stop_reason="max_candidates")
 
     async with graph.tx() as cx:
-        cells = await q.ablation_cells(cx, task_name="circle_packing")
+        cells = await q.ablation_cells(cx, task_name="circle_packing", machine_class=_ABLATE_MC)
     assert [c.run_id for c in cells] == [labelled_finished]
     assert labelled_unfinished not in [c.run_id for c in cells]
+    assert other_machine_class not in [c.run_id for c in cells]
 
 
 async def test_ablation_summarize_reads_per_config_means_from_postgres(graph):
     from bench.tasks.circle_packing.task import SPEC
     from frontier.ablation import summarize
 
-    run_a0 = await _make_run(graph, config={"ablation_label": "A"}, seed=0)
+    run_a0 = await _make_run(graph, config={"ablation_label": "A"}, seed=0, machine_class=_ABLATE_MC)
     await _candidate_evaluated_at(graph, run_a0, stage=SPEC.scoring_stage, score=2.0)
-    run_a1 = await _make_run(graph, config={"ablation_label": "A"}, seed=1)
+    run_a1 = await _make_run(graph, config={"ablation_label": "A"}, seed=1, machine_class=_ABLATE_MC)
     await _candidate_evaluated_at(graph, run_a1, stage=SPEC.scoring_stage, score=4.0)
-    run_b0 = await _make_run(graph, config={"ablation_label": "B"}, seed=0)  # finished, but never evaluated
+    run_b0 = await _make_run(
+        graph, config={"ablation_label": "B"}, seed=0, machine_class=_ABLATE_MC
+    )  # finished, but never evaluated
     async with graph.tx() as cx:
         for run_id in (run_a0, run_a1, run_b0):
             await q.finish_run(cx, run_id, status="finished", stop_reason="max_candidates")
 
-    rows = await summarize(graph, SPEC)
+    rows = await summarize(graph, SPEC, machine_class=_ABLATE_MC)
     by_label = {r.label: r for r in rows}
 
     assert by_label["A"].n_cells == 2
@@ -1321,9 +1358,28 @@ async def test_ablation_summarize_omits_configs_with_no_finished_cells(graph):
     from bench.tasks.circle_packing.task import SPEC
     from frontier.ablation import summarize
 
-    run_id = await _make_run(graph, config={"ablation_label": "D"}, seed=0)
+    run_id = await _make_run(graph, config={"ablation_label": "D"}, seed=0, machine_class=_ABLATE_MC)
     async with graph.tx() as cx:
         await q.finish_run(cx, run_id, status="finished", stop_reason="max_candidates")
 
-    rows = await summarize(graph, SPEC)
+    rows = await summarize(graph, SPEC, machine_class=_ABLATE_MC)
     assert {r.label for r in rows} == {"D"}  # A, B, C never ran -- must not appear as empty rows
+
+
+async def test_ablation_summarize_does_not_blend_machine_classes(graph):
+    """The failure this whole scoping exists to prevent: averaging a free
+    validation matrix's results into the real one's cross-seed comparison."""
+    from bench.tasks.circle_packing.task import SPEC
+    from frontier.ablation import summarize
+
+    fake_run = await _make_run(graph, config={"ablation_label": "A"}, seed=0, machine_class="ablate-fake")
+    await _candidate_evaluated_at(graph, fake_run, stage=SPEC.scoring_stage, score=1.0)
+    live_run = await _make_run(graph, config={"ablation_label": "A"}, seed=0, machine_class="ablate-live")
+    await _candidate_evaluated_at(graph, live_run, stage=SPEC.scoring_stage, score=9.0)
+    async with graph.tx() as cx:
+        await q.finish_run(cx, fake_run, status="finished", stop_reason="max_candidates")
+        await q.finish_run(cx, live_run, status="finished", stop_reason="max_candidates")
+
+    live_rows = {r.label: r for r in await summarize(graph, SPEC, machine_class="ablate-live")}
+    assert live_rows["A"].n_cells == 1
+    assert live_rows["A"].mean_best_score == pytest.approx(9.0)
