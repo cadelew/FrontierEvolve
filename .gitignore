@@ -11,3 +11,6 @@ dist/
 .env
 .env.*
 !.env.example
+
+# Run scratch + content-addressed store (program sources live here)
+.frontier/

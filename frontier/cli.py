@@ -8,7 +8,6 @@ import decimal
 import os
 import pathlib
 import sys
-import tempfile
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +17,16 @@ if TYPE_CHECKING:
     from frontier.run import RunReport
 
 _TIER_NAMES = {t.value: t for t in Tier}
+
+# Where a run keeps its content-addressed store and scratch space.
+#
+# NOT the system temp directory, which is where this used to default. Program
+# *source* lives in the CAS while the graph holds only its hash, so the two
+# halves of a run's state had different durability: Postgres survived in a
+# Docker volume, /tmp did not. Losing it made every run unresumable and every
+# evolved program unrecoverable -- scores without the code that earned them.
+# Project-local and durable, so `--resume` means what it says.
+_DEFAULT_WORK_ROOT = pathlib.Path(".frontier")
 _ABLATION_CONFIG_ORDER = ("A", "B", "C", "D")
 
 
@@ -128,7 +137,7 @@ async def _run(args: argparse.Namespace) -> int:
         evaluator_concurrency=args.evaluator_concurrency,
     )
 
-    work_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-run"))
+    work_root = pathlib.Path(args.work_root or (_DEFAULT_WORK_ROOT / "run"))
     store = ContentStore(work_root / "cas")
     adapter = _build_adapter(args)
 
@@ -276,7 +285,7 @@ async def _ablate(args: argparse.Namespace) -> int:
 
     task = load_spec(resolve(args.task))
     dsn = args.dsn or default_dsn()
-    work_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-ablate"))
+    work_root = pathlib.Path(args.work_root or (_DEFAULT_WORK_ROOT / "ablate"))
     store = ContentStore(work_root / "cas")
     target_metric = _parse_target_metric(args.target_metric)
     # A free (fake-adapter) matrix and a live one share task, labels, and
@@ -404,7 +413,7 @@ async def _report(args: argparse.Namespace) -> int:
             from frontier.ablation import reverify_equal_n
             from frontier.store import ContentStore
 
-            equal_n_root = pathlib.Path(args.work_root or (pathlib.Path(tempfile.gettempdir()) / "frontier-ablate"))
+            equal_n_root = pathlib.Path(args.work_root or (_DEFAULT_WORK_ROOT / "ablate"))
             equal_n_rows = await reverify_equal_n(
                 graph,
                 task,
