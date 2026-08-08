@@ -94,8 +94,20 @@ class LocalRunner:
     ) -> None:
         self.store = store
         self.machine_class = machine_class
-        self.work_root = pathlib.Path(work_root) if work_root else pathlib.Path(tempfile.gettempdir()) / "frontier-eval"
-        self.work_root.mkdir(parents=True, exist_ok=True)
+        root = pathlib.Path(work_root) if work_root else pathlib.Path(tempfile.gettempdir()) / "frontier-eval"
+        root.mkdir(parents=True, exist_ok=True)
+        # Absolute, always. The child is launched with `cwd=scratch`, and the
+        # Seatbelt profile is passed to sandbox-exec by path -- so a relative
+        # work root resolves against the scratch dir instead of the caller's
+        # cwd, and sandbox-exec looks for the profile nested inside itself.
+        # It fails before Python starts, with exit 65 and no traceback.
+        #
+        # This was not hypothetical: the default moved from tempfile.mkdtemp()
+        # (absolute) to `.frontier` (relative) to stop losing program sources
+        # on reboot, and that one difference made every evaluation in the next
+        # run fail identically. Resolving here rather than at the callers
+        # covers all of them at once.
+        self.work_root = root.resolve()
         self.keep_scratch = keep_scratch
 
     async def evaluate(

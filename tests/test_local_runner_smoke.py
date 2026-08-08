@@ -44,6 +44,39 @@ async def test_success_path(tmp_path, runner):
     assert result.exit_code == 0
 
 
+async def test_a_relative_work_root_still_evaluates(tmp_path, monkeypatch):
+    """The child runs with `cwd=scratch` and sandbox-exec is handed the
+    Seatbelt profile by path. A relative work root therefore resolves against
+    the scratch dir rather than the caller's cwd, and sandbox-exec looks for
+    the profile nested inside itself -- exit 65, before Python starts, with an
+    empty traceback.
+
+    Not hypothetical: the default moved from tempfile.mkdtemp() (absolute) to
+    `.frontier` (relative) so program sources would survive a reboot, and
+    every evaluation in the next live run failed identically at s0_import.
+    """
+    monkeypatch.chdir(tmp_path)
+    runner = LocalRunner(store=ContentStore(tmp_path / "cas"), work_root=pathlib.Path("relative-work"))
+    assert runner.work_root.is_absolute()
+
+    candidate = _write(tmp_path / "candidate.py", "def solve(n):\n    return n * 2\n")
+    evaluator = _write(
+        tmp_path / "evaluator.py",
+        "from frontier.spec import EvalOutcome\n"
+        "def evaluate(candidate, stage, shard_id, seed):\n"
+        "    return EvalOutcome.success(score=float(candidate.solve(21)))\n",
+    )
+    result = await runner.evaluate(
+        candidate_path=candidate,
+        evaluator_path=evaluator,
+        stage=StageSpec(name="s0", timeout_s=10.0),
+        shard_id="default",
+        seed=0,
+    )
+    assert result.status is EvalStatus.OK, f"exit={result.exit_code} stderr={result.stderr_head!r}"
+    assert result.metric("score").mean == 42.0
+
+
 async def test_candidate_crash_path(tmp_path, runner):
     candidate = _write(tmp_path / "candidate.py", "def solve(n):\n    raise RuntimeError('boom')\n")
     evaluator = _write(

@@ -26,7 +26,11 @@ _TIER_NAMES = {t.value: t for t in Tier}
 # Docker volume, /tmp did not. Losing it made every run unresumable and every
 # evolved program unrecoverable -- scores without the code that earned them.
 # Project-local and durable, so `--resume` means what it says.
-_DEFAULT_WORK_ROOT = pathlib.Path(".frontier")
+# Resolved, not just relative-to-cwd. `LocalRunner` resolves its own work root
+# too (it must -- it launches children with `cwd=scratch`), but the content
+# store is derived from this same path and a run that chdir'd would otherwise
+# write its artifacts somewhere other than where `frontier show` looks for them.
+_DEFAULT_WORK_ROOT = pathlib.Path(".frontier").resolve()
 _ABLATION_CONFIG_ORDER = ("A", "B", "C", "D")
 
 
