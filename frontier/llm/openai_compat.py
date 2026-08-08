@@ -67,22 +67,42 @@ def usage_from_openai(payload: dict[str, Any]) -> Usage:
     total is wrong, but a negative token count would flow into `cost_of` and
     produce a negative cost, which is worse than being slightly off.
 
-    `reasoning_tokens` is *not* inside `completion_tokens` on xAI, and is
-    billed. Measured rather than assumed: a grok-4.5 reply reported
-    prompt=235, completion=60, reasoning=96, total=391 -- and 235+60+96 is
-    exactly 391, so the three are disjoint. Reading `completion_tokens`
-    alone would undercount output on every reasoning model, which is
-    precisely where output dominates cost.
+    `reasoning_tokens` is billed as output, but whether it is already inside
+    `completion_tokens` differs by provider -- and guessing wrong is a 2x
+    error on the term that dominates cost. Both were measured, not assumed:
+
+        grok-4.5    prompt=235 completion=60  reasoning=96  total=391
+        deepseek    prompt=25  completion=119 reasoning=110 total=144
+
+    On xAI 235+60+96 == 391, so the three are disjoint and reasoning must be
+    added. On DeepSeek 25+119 == 144 already, so reasoning is a *subset* of
+    completion and adding it would double-count.
+
+    So `total_tokens` decides it rather than a table of provider names: the
+    payload states its own convention, and a provider that changes theirs is
+    followed automatically instead of silently mis-billed. When the total is
+    missing or reconciles with neither, reasoning is added -- over-reporting
+    stops a run early, under-reporting overruns the budget.
     """
     prompt_tokens = int(payload.get("prompt_tokens") or 0)
     completion_tokens = int(payload.get("completion_tokens") or 0)
+    total_tokens = int(payload.get("total_tokens") or 0)
     prompt_details = payload.get("prompt_tokens_details") or {}
     completion_details = payload.get("completion_tokens_details") or {}
-    cached = int(prompt_details.get("cached_tokens") or 0)
+    # DeepSeek also reports the cache split as top-level
+    # `prompt_cache_hit_tokens`, and its docs define prompt_tokens as
+    # hit + miss, so the same subtraction holds either way. Reading only the
+    # nested field on a provider that omits it would score every request as a
+    # total cache miss and bill a 1/50 discount at full price.
+    cached = int(prompt_details.get("cached_tokens") or payload.get("prompt_cache_hit_tokens") or 0)
     reasoning = int(completion_details.get("reasoning_tokens") or 0)
+
+    reasoning_already_counted = bool(reasoning) and total_tokens == prompt_tokens + completion_tokens
+    output_tokens = completion_tokens if reasoning_already_counted else completion_tokens + reasoning
+
     return Usage(
         input_tokens=max(0, prompt_tokens - cached),
-        output_tokens=completion_tokens + reasoning,
+        output_tokens=output_tokens,
         cache_creation_input_tokens=0,
         cache_read_input_tokens=min(cached, prompt_tokens),
     )

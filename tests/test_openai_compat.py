@@ -229,6 +229,52 @@ def test_reasoning_tokens_are_added_to_output_not_ignored():
     assert usage.input_tokens + usage.cache_read_input_tokens + usage.output_tokens == 391
 
 
+def test_reasoning_tokens_are_not_double_counted_when_the_provider_includes_them():
+    """Measured against a real deepseek-v4-pro reply: prompt=25,
+    completion=119, reasoning=110, total=144. Here 25+119 == 144 *already*,
+    so reasoning is a subset of completion and adding it would bill 229
+    output tokens where DeepSeek charges for 119 -- a 2x error on the term
+    that dominates cost. The opposite convention from xAI, on the same
+    OpenAI-shaped field."""
+    usage = usage_from_openai(
+        {
+            "prompt_tokens": 25,
+            "completion_tokens": 119,
+            "total_tokens": 144,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 110},
+            "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 25,
+        }
+    )
+    assert usage.output_tokens == 119
+    assert usage.input_tokens == 25
+
+
+def test_an_absent_total_falls_back_to_over_reporting():
+    """Without `total_tokens` the convention cannot be determined. Adding
+    reasoning stops a run early; omitting it overruns the budget."""
+    usage = usage_from_openai(
+        {
+            "prompt_tokens": 25,
+            "completion_tokens": 119,
+            "completion_tokens_details": {"reasoning_tokens": 110},
+        }
+    )
+    assert usage.output_tokens == 229
+
+
+def test_the_cache_split_is_read_from_deepseeks_top_level_field():
+    """A provider that reports only `prompt_cache_hit_tokens` and omits the
+    nested `cached_tokens` would otherwise score as a total cache miss, and
+    DeepSeek's cache costs 1/50 of fresh input."""
+    usage = usage_from_openai(
+        {"prompt_tokens": 6000, "completion_tokens": 100, "prompt_cache_hit_tokens": 5800}
+    )
+    assert usage.cache_read_input_tokens == 5800
+    assert usage.input_tokens == 200
+
+
 def test_a_reasoning_heavy_reply_costs_more_than_its_completion_alone_suggests():
     quiet = usage_from_openai({"prompt_tokens": 100, "completion_tokens": 50})
     thinking = usage_from_openai(

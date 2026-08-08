@@ -60,6 +60,31 @@ PRICES: dict[str, Prices] = {
         cache_read_multiplier=decimal.Decimal("0.25"),
         long_context_threshold=200_000,
     ),
+    # DeepSeek, from their published model table. `input` is the cache-MISS
+    # rate, which is what an uncached token actually bills at; the cache-hit
+    # rate is expressed as the multiplier, the same convention as above.
+    #
+    # Their cache discount is far steeper than anyone else's -- $0.0028
+    # against $0.14 is 1/50, where Anthropic is 1/10 -- which makes the
+    # stable-prefix layout worth proportionally more here than it was on
+    # Claude. No long-context tier: the table quotes one rate across the
+    # full 1M window, so there is no threshold to refuse at.
+    #
+    # Both models default to *thinking* mode, and reasoning tokens bill as
+    # output. `usage_from_openai` already folds `reasoning_tokens` into
+    # output, so that is counted rather than silently free.
+    "deepseek-v4-flash": Prices(
+        input=decimal.Decimal("0.14"),
+        output=decimal.Decimal("0.28"),
+        cache_read_multiplier=decimal.Decimal("0.02"),
+    ),
+    # 0.003625/0.435 is 1/120; rounded up in the sixth place because for a
+    # budget governor over-estimating fails safe and under-estimating does not.
+    "deepseek-v4-pro": Prices(
+        input=decimal.Decimal("0.435"),
+        output=decimal.Decimal("0.87"),
+        cache_read_multiplier=decimal.Decimal("0.008334"),
+    ),
 }
 
 
