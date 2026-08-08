@@ -151,6 +151,7 @@ async def _run(args: argparse.Namespace) -> int:
             scheduler=scheduler,
             no_memo=args.no_memo,
             plateau_patience=args.plateau_patience,
+            plateau_stop=args.plateau_stop,
         )
     finally:
         await graph.close()
@@ -579,6 +580,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="after N candidates with no new global best, force one EXPLORE at the strongest allowed tier "
         "with a widened context. Off by default; needs --scheduler bandit. This is the only mechanism that "
         "reacts to the search stalling rather than applying a fixed reservation throughout.",
+    )
+    run.add_argument(
+        "--plateau-stop",
+        type=int,
+        default=None,
+        metavar="N",
+        help="end the run after N candidates with no new global best. Off by default. A measured grok-4.5 run "
+        "peaked at candidate 21 and then spent ~$2.70 on 30 more that improved nothing, which is what this "
+        "exists to stop paying for.",
     )
     run.add_argument(
         "--no-memo",

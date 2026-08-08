@@ -559,9 +559,9 @@ async def test_plateau_escalation_is_off_unless_asked_for(graph, tmp_path):
 
 async def test_plateau_triggers_only_after_patience_is_exhausted(graph, tmp_path):
     harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
-    harness.candidates_since_best = 2
+    harness._since_escalation = 2
     assert harness._plateau_triggered() is False
-    harness.candidates_since_best = 3
+    harness._since_escalation = 3
     assert harness._plateau_triggered() is True
 
 
@@ -576,7 +576,7 @@ async def test_escalation_forces_explore_at_the_strongest_allowed_tier(graph, tm
         allowed_tiers=frozenset({Tier.CHEAP, Tier.MID, Tier.STRONG}),
         plateau_patience=2,
     )
-    harness.candidates_since_best = 5
+    harness._since_escalation = 5
 
     job = harness.next_job()
     pick = job.payload
@@ -591,7 +591,7 @@ async def test_escalation_respects_a_cheap_only_run(graph, tmp_path):
     """`--tiers cheap` is a spending decision. Escalation may not silently
     promote past it."""
     harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=1)
-    harness.candidates_since_best = 4
+    harness._since_escalation = 4
 
     pick = harness.next_job().payload
     assert pick.arm.tier is Tier.CHEAP
@@ -600,10 +600,10 @@ async def test_escalation_respects_a_cheap_only_run(graph, tmp_path):
 
 async def test_escalating_resets_the_counter_so_it_does_not_fire_forever(graph, tmp_path):
     harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
-    harness.candidates_since_best = 3
+    harness._since_escalation = 3
 
     harness.next_job()
-    assert harness.candidates_since_best == 0
+    assert harness._since_escalation == 0
     assert harness._plateau_triggered() is False
     assert harness.plateau_escalations == 1
 
@@ -692,3 +692,63 @@ async def test_transient_failures_do_not_trip_the_give_up(graph, tmp_path):
         skip_preflight=True,
     )
     assert report.summary.stop_reason is not StopReason.FATAL
+
+
+# -- plateau stop --------------------------------------------------------------
+
+
+async def test_escalating_no_longer_hides_the_stall_from_the_report(graph, tmp_path):
+    """One counter used to serve both escalation pacing and stall reporting,
+    so every escalation reset it -- run 1's real 21-candidate flat stretch
+    was reported as 11, and a plateau stop reading it would never fire."""
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
+    harness.candidates_since_best = 9
+    harness._since_escalation = 3
+
+    harness.next_job()  # escalates
+
+    assert harness.plateau_escalations == 1
+    assert harness._since_escalation == 0, "escalation must reset its own pacing counter"
+    assert harness.candidates_since_best == 9, "escalation must not erase the real stall"
+
+
+async def test_plateau_stop_is_off_by_default(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    assert harness.plateau_stop is None
+    fired = []
+    harness.on_plateau_stop = fired.append
+    for _ in range(50):
+        harness.candidates_since_best += 1
+    assert fired == []
+
+
+async def test_a_run_that_stops_improving_ends_instead_of_spending(graph, tmp_path):
+    """The measured case: a run peaked at candidate 21 and spent ~$2.70 on
+    30 further candidates that improved nothing."""
+    from frontier.llm.fake import MutatingAdapter
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=5),
+        config=RunConfig(
+            max_candidates=200,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import", "s1_smoke"),
+        cache_namespace="plateau-stop",
+        scheduler=_bandit(),
+        plateau_stop=5,
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+    assert report.summary.stop_reason is StopReason.PLATEAU
+    assert report.summary.candidates_admitted < 200, "it must stop early, not run to max_candidates"
+    assert report.longest_plateau >= 5

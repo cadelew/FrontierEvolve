@@ -50,6 +50,7 @@ class StopReason(enum.Enum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     WALL_CLOCK = "wall_clock"
     TARGET_REACHED = "target_reached"
+    PLATEAU = "plateau"
     NO_WORK = "no_work"
     INTERRUPTED = "interrupted"
     FATAL = "fatal"
@@ -200,6 +201,19 @@ class Controller:
 
     def note_target_reached(self) -> None:
         self._target_hit = True
+
+    def note_plateau(self, message: str) -> None:
+        """Stop: the search has stopped finding anything and is now just
+        spending. Distinct from FATAL (something is broken) and from
+        MAX_CANDIDATES (the run did what it was asked) -- this is the run
+        ending early *because continuing has no expected value*.
+
+        The measured case: a grok-4.5 run peaked at candidate 21 and then
+        produced nothing across the remaining 30, which is 59% of the run
+        and roughly $2.70 spent for no improvement.
+        """
+        self.errors.append(("plateau", message))
+        self._stopped = StopReason.PLATEAU
 
     def note_fatal(self, message: str) -> None:
         """Stop the run: something is failing in a way retrying cannot fix.

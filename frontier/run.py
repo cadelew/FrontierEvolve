@@ -320,6 +320,7 @@ class RunHarness:
         no_memo: bool = False,
         target_metric: tuple[str, float] | None = None,
         plateau_patience: int | None = None,
+        plateau_stop: int | None = None,
         max_consecutive_generate_errors: int = 8,
     ) -> None:
         self.task = task
@@ -369,9 +370,20 @@ class RunHarness:
         # filling cells indefinitely, so admissions are exactly the wrong thing
         # to count. None disables escalation entirely.
         self.plateau_patience = plateau_patience
+        self.plateau_stop = plateau_stop
+        # Two counters, deliberately. `candidates_since_best` resets only on a
+        # genuinely new global best, so it measures the real stall and is what
+        # the stop and `longest_plateau` read. `_since_escalation` also resets
+        # when an escalation fires, so escalations pace themselves without
+        # masking the stall -- previously one counter served both, and every
+        # escalation silently reset it, which under-reported run 1's 21-candidate
+        # flat stretch as 11 and would have stopped a plateau stop from ever
+        # triggering.
         self.candidates_since_best = 0
+        self._since_escalation = 0
         self.longest_plateau = 0
         self.plateau_escalations = 0
+        self.on_plateau_stop: Callable[[str], None] | None = None
         # Give-up. A permanently-failing adapter (rejected key, unknown
         # model) otherwise loops forever: the CircuitBreaker keeps
         # half-opening and re-tripping, no candidate is produced to count
@@ -661,9 +673,19 @@ class RunHarness:
         # would hide the stall this is meant to detect.
         if admission.kind is AdmissionKind.NEW_BEST:
             self.candidates_since_best = 0
+            self._since_escalation = 0
         else:
             self.candidates_since_best += 1
+            self._since_escalation += 1
             self.longest_plateau = max(self.longest_plateau, self.candidates_since_best)
+            if (
+                self.plateau_stop is not None
+                and self.candidates_since_best >= self.plateau_stop
+                and self.on_plateau_stop is not None
+            ):
+                self.on_plateau_stop(
+                    f"{self.candidates_since_best} candidates with no new best (best {self.best_score})"
+                )
 
         if self.scheduler is not None and candidate_id in self._arm_of:
             arm = self._arm_of.pop(candidate_id)
@@ -716,7 +738,7 @@ class RunHarness:
         """
         if self.plateau_patience is None or self.scheduler is None:
             return False
-        return self.candidates_since_best >= self.plateau_patience
+        return self._since_escalation >= self.plateau_patience
 
     def next_job(self) -> ControllerJob | None:
         if self.scheduler is not None:
@@ -725,11 +747,12 @@ class RunHarness:
             # so the floor would be satisfied by it anyway.
             if self._plateau_triggered():
                 self.plateau_escalations += 1
-                # Reset on escalation rather than on the next improvement:
-                # otherwise every subsequent candidate stays over the
-                # threshold and the run escalates forever instead of giving
-                # the wild swing a chance to land.
-                self.candidates_since_best = 0
+                # Reset the *escalation* counter only: otherwise every
+                # subsequent candidate stays over the threshold and the run
+                # escalates forever instead of giving the wild swing a chance
+                # to land. The stall counter keeps running, so escalating does
+                # not hide the plateau from the stop or from the report.
+                self._since_escalation = 0
                 arm = Arm(Mode.EXPLORE, _strongest(self.allowed_tiers))
                 return ControllerJob(payload=ScheduledPick(arm, 1.0, forced=True, escalated=True))
             if self._explore_floor_triggered():
@@ -1191,6 +1214,7 @@ async def execute_run(
     no_memo: bool = False,
     ablation_label: str | None = None,
     plateau_patience: int | None = None,
+    plateau_stop: int | None = None,
     max_consecutive_generate_errors: int = 8,
 ) -> RunReport:
     recipe_name = recipe.name if recipe is not None else BestOnly.name
@@ -1239,6 +1263,7 @@ async def execute_run(
         no_memo=no_memo,
         target_metric=config.target_metric,
         plateau_patience=plateau_patience,
+        plateau_stop=plateau_stop,
         max_consecutive_generate_errors=max_consecutive_generate_errors,
     )
 
@@ -1267,6 +1292,7 @@ async def execute_run(
     # database access on either side of the call.
     harness.on_target_reached = controller.note_target_reached
     harness.on_fatal = controller.note_fatal
+    harness.on_plateau_stop = controller.note_plateau
     if harness.spent_at_target is not None:
         # The seed itself already met the target, checked before the
         # Controller existed to be told -- tell it now so the run doesn't
