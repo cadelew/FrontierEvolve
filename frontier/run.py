@@ -1187,7 +1187,13 @@ class RunHarness:
         """
         if result.ok:
             metric = result.metric(self.task.metrics[0].name, stage=self.scoring_stage)
-            self.last_feedback = EvalFeedback(stage=self.scoring_stage, score=metric.mean if metric else None)
+            duration_s, timeout_s = self._scoring_stage_timing(result)
+            self.last_feedback = EvalFeedback(
+                stage=self.scoring_stage,
+                score=metric.mean if metric else None,
+                duration_s=duration_s,
+                timeout_s=timeout_s,
+            )
             if metric is not None:
                 self._check_target(metric.name, metric.mean)
             return
@@ -1200,6 +1206,28 @@ class RunHarness:
                 stage=result.reached,
                 program_output=failure.stdout_head or None,
             )
+
+    def _scoring_stage_timing(self, result: CascadeResult) -> tuple[float | None, float | None]:
+        """How long the scoring stage ran, and what it was allowed.
+
+        Read from the scoring stage specifically rather than `result.wall_s`,
+        which sums the whole cascade -- the screening stages run a different
+        instance under a different limit, so their time says nothing about
+        whether the scored run used its budget.
+
+        A cached outcome still carries the duration measured when it was first
+        evaluated, which remains the right answer: it is how long this program
+        takes, not how long we spent finding that out.
+        """
+        for outcome in result.stages:
+            if outcome.stage != self.scoring_stage:
+                continue
+            try:
+                timeout_s = self.task.stage(outcome.stage).timeout_s
+            except KeyError:
+                return None, None
+            return outcome.result.duration_s, timeout_s
+        return None, None
 
     def _check_target(self, metric_name: str, value: float) -> None:
         """M5's headline metric: dollars spent before first crossing a fixed

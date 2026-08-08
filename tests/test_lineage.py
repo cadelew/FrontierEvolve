@@ -560,6 +560,77 @@ async def test_an_empty_archive_falls_back_to_the_seed_with_no_parent(graph, tmp
     assert action["context_recipe"] == "seed_fallback"
 
 
+async def test_feedback_carries_the_scoring_stages_measured_runtime(graph, tmp_path):
+    """Timing has been measured on every evaluation since M0 and never
+    reached the model. It has to come from the *scoring* stage specifically:
+    `wall_s` sums the whole cascade, and the screening stages run a smaller
+    instance under a different limit, so their time says nothing about
+    whether the scored run used its budget."""
+    import pathlib
+
+    from frontier.control.loop import EvalJob
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Tier
+    from frontier.normalize import program_hashes
+    from frontier.run import RunHarness, seed_program
+
+    async with graph.tx() as cx:
+        run_id = await q.insert_run(
+            cx,
+            task_name=SPEC.name,
+            config={},
+            runtime_image="local:test",
+            machine_class="fake",
+            harness_version=HARNESS_VERSION,
+            normalizer_version=NORMALIZER_VERSION,
+            cache_namespace="",
+            seed=0,
+            budget_usd=decimal.Decimal("1"),
+        )
+
+    scoring_stage = SPEC.scoring_stage
+    harness = RunHarness(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=0),
+        run_id=run_id,
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import", "s1_smoke", scoring_stage),
+    )
+    await harness.seed()
+
+    # A *valid* packing, so the cascade actually reaches the scoring stage --
+    # BASE overlaps by construction and dies at s0_import. Derived from the
+    # real seed so it stays valid, with the radius nudged so it hashes
+    # differently from the seed the harness already evaluated.
+    source = seed_program(SPEC).replace("r = min(", "r = 0.999 * min(")
+    exact, norm = program_hashes(source.encode())
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx,
+            run_id=harness.run_id,
+            generation=1,
+            exact_hash=exact,
+            norm_hash=norm,
+            status="seed",
+            source_hash=harness.store.put_text(source),
+        )
+    job = EvalJob(candidate_id=candidate_id, source_bytes=source.encode(), norm_hash=norm, seed=0)
+    result = await harness.evaluate(job)
+    harness.on_evaluated(job, result)
+
+    fb = harness.last_feedback
+    assert fb is not None and fb.score is not None
+    assert fb.timeout_s == SPEC.stage(scoring_stage).timeout_s
+    assert fb.duration_s is not None and fb.duration_s > 0
+    # The grid seed returns immediately; the point of the mechanism is that
+    # this is visibly a small fraction of what it was allowed.
+    assert fb.duration_s < fb.timeout_s
+
+
 async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_best(graph, tmp_path):
     """M2 changed `on_evaluated`'s feedback from the archive's running best to
     the specific candidate just evaluated -- meaningful once a recipe shows

@@ -441,6 +441,13 @@ class EvalFeedback:
     # which is exactly what a stalled run keeps doing.
     stalled_for: int | None = None
     stalled_best: float | None = None
+    # How long the program actually ran, against the limit it was given.
+    # Measured on every evaluation since M0 and, until now, never shown to
+    # the model that wrote it: a candidate could score well in 4% of its
+    # time budget and be told only its score, which makes "spend the
+    # budget" advice in a contract unfalsifiable from the inside.
+    duration_s: float | None = None
+    timeout_s: float | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -515,15 +522,35 @@ class PromptBuilder:
                 lines.append(untrusted("failure detail", feedback.failure_signature))
         elif feedback.score is not None:
             lines.append(f"Scored {feedback.score:.6g} at stage `{feedback.stage}`.")
+        # Stated as measurement, not advice. Whether a given task rewards
+        # using more of its budget is the contract's business; this only
+        # reports what the program did, which the model otherwise cannot
+        # observe about its own code.
+        if feedback.duration_s is not None and feedback.timeout_s:
+            share = feedback.duration_s / feedback.timeout_s
+            lines.append(
+                f"It ran in {feedback.duration_s:.2f}s of the {feedback.timeout_s:.0f}s "
+                f"limit for that stage ({share:.0%} of the time available)."
+            )
         if feedback.stalled_for:
+            # States that the search has stalled and nothing more. Earlier
+            # versions named `scipy.optimize`, then named the technique without
+            # the library; both handed over the answer, and a run that reached
+            # the target could not distinguish a search that found the method
+            # from one that was told it. OpenEvolve's published circle-packing
+            # result came out of exactly that kind of hint -- a human edited
+            # their system prompt to suggest optimization techniques after it
+            # plateaued at 2.377. Leaving the hint out makes this a harder
+            # experiment than theirs, and a claim worth more if it lands.
+            #
+            # What remains is the one thing the model genuinely cannot know:
+            # each call sees a single parent and no history, so without this it
+            # keeps proposing variations of whatever it was shown.
             best = f" of {feedback.stalled_best:.6g}" if feedback.stalled_best is not None else ""
             lines.append(
                 f"IMPORTANT: the last {feedback.stalled_for} attempts have failed to beat the best score{best}. "
                 "Recent attempts have all been variations on one approach. Do not tune this program further -- "
-                "the remaining gain is not in its parameters. Propose a structurally different method. "
-                "If the current program constructs a solution by placing elements one at a time, consider "
-                "instead solving for all of the free variables simultaneously with a numerical optimizer "
-                "under explicit constraints -- `scipy.optimize` is available."
+                "the remaining gain is not in its parameters. Propose a structurally different method."
             )
         if feedback.program_output:
             lines.append("")
