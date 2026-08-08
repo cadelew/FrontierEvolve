@@ -26,7 +26,7 @@ from typing import Any
 from frontier.agents.gate import Gate, SeenIndex
 from frontier.agents.generator import GenerateJob, Generator
 from frontier.archive import Admission, AdmissionKind, Archive, Elite, build_grid
-from frontier.context import BestOnly, CellNeighbours, ContextRecipe
+from frontier.context import BestOnly, CellNeighbours, ContextRecipe, Selection
 from frontier.control.loop import Controller, EvalJob, RunConfig, RunSummary
 from frontier.control.loop import GenerateJob as ControllerJob
 from frontier.control.sched import (
@@ -414,6 +414,11 @@ class RunHarness:
         self.last_feedback: EvalFeedback | None = None
         self.patch_depths: dict[uuid.UUID, int] = {}
         self.generations: dict[uuid.UUID, int] = {}
+        # child -> the program that was actually patched to produce it. The
+        # evolutionary lineage, which `base_ref` is not: base_ref is a storage
+        # link and resets to None at every snapshot interval, so a chain
+        # walked through it silently ends every 20 candidates.
+        self.parents: dict[uuid.UUID, uuid.UUID] = {}
         self._modes = itertools.cycle(_COLD_START_MODES)
         self._seq = itertools.count()
         # The deepest stage the search may select on. When the caller
@@ -726,6 +731,69 @@ class RunHarness:
 
     # -- controller callbacks ------------------------------------------------
 
+    def _ancestors(self, candidate_id: uuid.UUID) -> set[uuid.UUID]:
+        """Every program this one descends from, nearest first.
+
+        Walks `self.parents`, which records the program actually patched.
+        Depth-capped and cycle-guarded: the DAG cannot contain a cycle by
+        construction (a child always outranks its parent by generation), but
+        a bug upstream should degrade to a short walk rather than hang the
+        sampler.
+        """
+        seen: set[uuid.UUID] = set()
+        cursor = self.parents.get(candidate_id)
+        while cursor is not None and cursor not in seen and len(seen) < 200:
+            seen.add(cursor)
+            cursor = self.parents.get(cursor)
+        return seen
+
+    def lineage_distance(self, a: uuid.UUID, b: uuid.UUID) -> float:
+        """How unrelated two programs are, in [0, 1].
+
+        Jaccard distance over ancestor sets: 0 when they share every
+        ancestor, 1 when they share none. This is the graph-native answer to
+        the question islands answer by partitioning the population -- and it
+        measures the thing that actually collapsed. The last live run held
+        eight of sixteen archive cells during its flat stretch while every
+        candidate was a variation of one hex-lattice approach: cell
+        coordinates describe a solution's *shape*, ancestry describes where
+        its *idea* came from.
+
+        Two programs with no recorded parent share nothing and no ancestors
+        at all; they read as maximally distant, which is right -- an
+        independent origin is exactly what an escalation is looking for.
+        """
+        # Each program counts as part of its own lineage. Without that,
+        # Jaccard over strict ancestors cannot tell a parent from a cousin at
+        # the same depth -- both have the identical ancestor set -- and
+        # "descends directly from" stops registering as relatedness at all.
+        anc_a = {a} | self._ancestors(a)
+        anc_b = {b} | self._ancestors(b)
+        union = anc_a | anc_b
+        if not union:
+            return 1.0
+        return 1.0 - (len(anc_a & anc_b) / len(union))
+
+    def _lineage_distant_selection(self) -> Selection | None:
+        """The elite whose ancestry diverges earliest from the current best.
+
+        What an escalation patches instead of the incumbent. Showing the
+        model the best program and asking for something structurally
+        different is self-defeating: the best program *is* the anchor. This
+        hands it the furthest-removed line of attack the run has found, and
+        its neighbours for context.
+        """
+        best = self.archive.best()
+        elites = self.archive.elites()
+        if best is None or len(elites) < 2:
+            return None
+        others = [e for e in elites if e.candidate_id != best.candidate_id]
+        if not others:
+            return None
+        base = max(others, key=lambda e: self.lineage_distance(e.candidate_id, best.candidate_id))
+        context = tuple(self.archive.neighbours(base.cell, radius=1))[:2]
+        return Selection(base=base, context=context, recipe="lineage_distant")
+
     def _plateau_triggered(self) -> bool:
         """True when the global best has not moved for `plateau_patience`
         candidates.
@@ -797,11 +865,27 @@ class RunHarness:
         else:
             recipe = self.recipe
 
+        feedback = self.last_feedback
+        if escalated:
+            # An escalation replaces the anchor as well as the mode. Asking
+            # for a structurally different idea while showing the incumbent
+            # is self-defeating -- the incumbent is what the model anchors
+            # on, and two escalations in the last live run changed nothing.
+            distant = self._lineage_distant_selection()
+            stalled = dataclasses.replace(
+                feedback if feedback is not None else EvalFeedback(),
+                stalled_for=self.candidates_since_best,
+                stalled_best=self.best_score,
+            )
+            feedback = stalled
+
         # Captured before the await: the archive moves as other candidates
         # land, and the lineage has to name the programs this reply was
         # actually shown, not whichever happen to be in the archive when it
         # returns.
-        selection = recipe.select(self.archive, mode=mode, rng=self._rng)
+        selection = (
+            distant if escalated and distant is not None else recipe.select(self.archive, mode=mode, rng=self._rng)
+        )
         if selection is not None:
             parent_source = selection.base.source
             parent_id: uuid.UUID | None = selection.base.candidate_id
@@ -822,7 +906,7 @@ class RunHarness:
             shown = ()
             recipe_name = "seed_fallback"
 
-        job = GenerateJob(parent_ids=shown, parents=parents, mode=mode, feedback=self.last_feedback, tier=tier)
+        job = GenerateJob(parent_ids=shown, parents=parents, mode=mode, feedback=feedback, tier=tier)
 
         outcome = await self.generator.generate(job)
         seq = next(self._seq)
@@ -1021,6 +1105,8 @@ class RunHarness:
 
         self.patch_depths[candidate_id] = storage.patch_depth
         self.generations[candidate_id] = generation
+        if parent_id is not None:
+            self.parents[candidate_id] = parent_id
         if self.scheduler is not None and arm is not None:
             # This candidate's outcome is not knowable until it evaluates --
             # possibly many actions later -- so the reward step in

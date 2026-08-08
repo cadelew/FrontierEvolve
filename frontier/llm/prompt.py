@@ -435,6 +435,12 @@ class EvalFeedback:
     stage: str | None = None
     score: float | None = None
     program_output: str | None = None
+    # Set only on an escalated (plateau) call. The model cannot otherwise
+    # know the search has stalled -- each call sees one parent and no
+    # history, so it keeps proposing variations of whatever it is shown,
+    # which is exactly what a stalled run keeps doing.
+    stalled_for: int | None = None
+    stalled_best: float | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -501,6 +507,13 @@ class PromptBuilder:
                 lines.append(untrusted("failure detail", feedback.failure_signature))
         elif feedback.score is not None:
             lines.append(f"Scored {feedback.score:.6g} at stage `{feedback.stage}`.")
+        if feedback.stalled_for:
+            best = f" of {feedback.stalled_best:.6g}" if feedback.stalled_best is not None else ""
+            lines.append(
+                f"IMPORTANT: the last {feedback.stalled_for} attempts have failed to beat the best score{best}. "
+                "Recent attempts have all been variations on one approach. Do not tune this program further -- "
+                "the remaining gain is not in its parameters. Propose a structurally different method."
+            )
         if feedback.program_output:
             lines.append("")
             lines.append(untrusted("program stdout", feedback.program_output))

@@ -752,3 +752,110 @@ async def test_a_run_that_stops_improving_ends_instead_of_spending(graph, tmp_pa
     assert report.summary.stop_reason is StopReason.PLATEAU
     assert report.summary.candidates_admitted < 200, "it must stop early, not run to max_candidates"
     assert report.longest_plateau >= 5
+
+
+# -- lineage-distance diversity (the graph-native answer to islands) ----------
+
+
+def _chain(harness, ids):
+    """Record `ids` as a parent->child lineage."""
+    for parent, child in itertools.pairwise(ids):
+        harness.parents[child] = parent
+
+
+async def test_lineage_distance_separates_siblings_from_strangers(graph, tmp_path):
+    """The measurement islands get by partitioning the population, taken
+    off the lineage DAG instead."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit())
+    root, a1, a2, b1 = (uuid.uuid4() for _ in range(4))
+    _chain(h, [root, a1, a2])  # a2 descends from a1 descends from root
+    _chain(h, [root, b1])  # b1 is a cousin: shares only root
+
+    close = h.lineage_distance(a2, a1)
+    far = h.lineage_distance(a2, b1)
+    assert close < far, "a child should be nearer its own parent than its cousin"
+
+
+async def test_an_unrelated_program_is_maximally_distant(graph, tmp_path):
+    h = await _harness(graph, tmp_path, scheduler=_bandit())
+    root, a1 = uuid.uuid4(), uuid.uuid4()
+    stranger = uuid.uuid4()
+    _chain(h, [root, a1])
+    assert h.lineage_distance(a1, stranger) == 1.0
+
+
+async def test_ancestor_walk_survives_a_cycle(graph, tmp_path):
+    """The DAG cannot cycle by construction, but a bug upstream must not
+    hang the sampler."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit())
+    a, b = uuid.uuid4(), uuid.uuid4()
+    h.parents[a] = b
+    h.parents[b] = a
+    assert h._ancestors(a) == {a, b}
+
+
+async def test_escalation_patches_the_most_lineage_distant_elite(graph, tmp_path):
+    """Not the incumbent. Showing the best program while asking for a
+    structurally different one anchors the model on what it should leave --
+    two escalations in the last live run changed nothing."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=2)
+
+    root = uuid.uuid4()
+    best_id, cousin_id = uuid.uuid4(), uuid.uuid4()
+    mid = uuid.uuid4()
+    _chain(h, [root, mid, best_id])  # best sits deep in one lineage
+    _chain(h, [uuid.uuid4(), cousin_id])  # cousin comes from elsewhere entirely
+
+    for cid, cell, score in ((best_id, (0, 0), 9.0), (cousin_id, (1, 1), 1.0)):
+        h.archive.consider(
+            Elite(
+                candidate_id=cid,
+                norm_hash=f"ast1:{uuid.uuid4().hex}",
+                source="# x",
+                score=score,
+                cell=cell,
+                generation=0,
+                patch_depth=0,
+            )
+        )
+    assert h.archive.best() is not None and h.archive.best().candidate_id == best_id
+
+    selection = h._lineage_distant_selection()
+    assert selection is not None
+    assert selection.base.candidate_id == cousin_id, "escalation must leave the incumbent's lineage"
+    assert selection.recipe == "lineage_distant"
+
+
+async def test_no_distant_selection_before_the_archive_has_alternatives(graph, tmp_path):
+    """With one elite there is nowhere else to go; escalation falls back to
+    the ordinary widened-context path rather than inventing a parent."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=2)
+    h.archive.consider(
+        Elite(
+            candidate_id=uuid.uuid4(),
+            norm_hash="ast1:solo",
+            source="# x",
+            score=1.0,
+            cell=(0, 0),
+            generation=0,
+            patch_depth=0,
+        )
+    )
+    assert h._lineage_distant_selection() is None
+
+
+def test_a_stalled_prompt_tells_the_model_to_stop_tuning():
+    """Each call sees one parent and no history, so the model cannot know
+    the search has stalled -- it keeps refining whatever it is handed."""
+    from frontier.llm.prompt import EvalFeedback, PromptBuilder
+
+    builder = PromptBuilder(task_name="circle_packing", contract="contract")
+    parts = builder.build(
+        parents=(),
+        mode=Mode.EXPLORE,
+        feedback=EvalFeedback(stalled_for=30, stalled_best=2.6207, stage="s2_full"),
+    )
+    text = parts.volatile_text
+    assert "30" in text
+    assert "2.6207" in text
+    assert "structurally different" in text
