@@ -1462,3 +1462,64 @@ async def test_ablation_summarize_does_not_blend_machine_classes(graph):
     live_rows = {r.label: r for r in await summarize(graph, SPEC, machine_class="ablate-live")}
     assert live_rows["A"].n_cells == 1
     assert live_rows["A"].mean_best_score == pytest.approx(9.0)
+
+
+# -- run_timeline: retrieving what a run produced -----------------------------
+
+
+async def test_run_timeline_marks_where_the_search_actually_moved(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    for score in (2.0, 1.5, 3.0, 2.5, 4.0):
+        await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=score)
+
+    async with graph.tx() as cx:
+        rows = await q.run_timeline(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+
+    assert [r.ordinal for r in rows] == [1, 2, 3, 4, 5]
+    assert [r.score for r in rows] == [2.0, 1.5, 3.0, 2.5, 4.0]
+    # 2.0 opens, 3.0 and 4.0 advance; 1.5 and 2.5 do not.
+    assert [r.is_new_best for r in rows] == [True, False, True, False, True]
+
+
+async def test_run_timeline_honours_minimize_direction(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    for score in (5.0, 6.0, 3.0):
+        await _candidate_evaluated_at(graph, run_id, stage="s2_full", score=score)
+
+    async with graph.tx() as cx:
+        rows = await q.run_timeline(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MINIMIZE,
+        )
+    assert [r.is_new_best for r in rows] == [True, False, True]
+
+
+async def test_run_timeline_is_empty_for_a_run_that_scored_nothing(graph):
+    from frontier.types import MetricDirection
+
+    run_id = await _make_run(graph)
+    async with graph.tx() as cx:
+        rows = await q.run_timeline(
+            cx,
+            run_id,
+            task_name="circle_packing",
+            metric="total_radius",
+            stage="s2_full",
+            direction=MetricDirection.MAXIMIZE,
+        )
+    assert rows == []

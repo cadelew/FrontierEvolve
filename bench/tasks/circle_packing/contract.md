@@ -37,8 +37,9 @@ radii, and press circles into the corners.
 
 ## Constraints
 
-Pure Python plus the standard library. No network, no filesystem, no
-subprocesses; the evaluation sandbox denies all three.
+No network, no filesystem, no subprocesses; the evaluation sandbox denies
+all three. What you may import is listed under "Available to import" above --
+that list is read from the environment, so it is accurate.
 
 ## You have a compute budget, and you should spend it
 

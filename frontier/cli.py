@@ -512,6 +512,67 @@ def _cmd_ablate(args: argparse.Namespace) -> int:
     return asyncio.run(_ablate(args))
 
 
+async def _show(args: argparse.Namespace) -> int:
+    """Retrieve what a run actually produced -- the programs, not the scores."""
+    from bench.registry import resolve
+    from frontier.graph import queries as q
+    from frontier.graph.store import GraphStore, default_dsn
+    from frontier.lineage import materialize
+    from frontier.store import ContentStore
+    from frontier.tasks import load_spec
+
+    task = load_spec(resolve(args.task))
+    metric = task.metrics[0].name
+    work_root = pathlib.Path(args.work_root or (_DEFAULT_WORK_ROOT / "run"))
+    store = ContentStore(work_root / "cas")
+    graph = await GraphStore.connect(args.dsn or default_dsn())
+    try:
+        async with graph.tx() as cx:
+            if args.candidate:
+                source = await materialize(cx, store, uuid.UUID(args.candidate))
+                print(source)
+                return 0
+
+            if not args.run_id:
+                raise SystemExit("frontier show needs --run-id (or --candidate)")
+            run_id = uuid.UUID(args.run_id)
+            timeline = await q.run_timeline(
+                cx,
+                run_id,
+                task_name=task.name,
+                metric=metric,
+                stage=task.scoring_stage,
+                direction=task.metric_direction(metric),
+            )
+            if not timeline:
+                print("no scored candidates recorded for this run")
+                return 0
+
+            if args.best or args.source:
+                improving = [row for row in timeline if row.is_new_best]
+                target = improving[-1] if improving else timeline[0]
+                print(await materialize(cx, store, target.candidate_id))
+                return 0
+
+            print(f"{'#':>4}  {'score':>12}  {'':1} {'mode':<10} {'cost':>8}  candidate")
+            for row in timeline:
+                mark = "*" if row.is_new_best else " "
+                cost = f"${float(row.cost_usd):.4f}" if row.cost_usd is not None else "-"
+                print(
+                    f"{row.ordinal:>4}  {row.score:>12.6f}  {mark} {(row.mode or '-'):<10} {cost:>8}  "
+                    f"{row.candidate_id}"
+                )
+            improved = sum(1 for row in timeline if row.is_new_best)
+            print(f"\n{len(timeline)} scored candidates, {improved} of them a new best (*)")
+    finally:
+        await graph.close()
+    return 0
+
+
+def _cmd_show(args: argparse.Namespace) -> int:
+    return asyncio.run(_show(args))
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
     return asyncio.run(_report(args))
 
@@ -678,6 +739,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ablate.add_argument("--wandb-project", default="frontier-evolve")
     ablate.set_defaults(func=_cmd_ablate)
+
+    show = sub.add_parser("show", help="retrieve what a run produced -- its timeline and its programs")
+    show.add_argument("--task", default="circle_packing")
+    show.add_argument("--run-id", default=None, metavar="RUN_ID")
+    show.add_argument("--candidate", default=None, metavar="ID", help="print one candidate's source and exit")
+    show.add_argument("--best", action="store_true", help="print the source of the run's best-scoring program")
+    show.add_argument("--source", action="store_true", help="alias for --best")
+    show.add_argument("--work-root", default=None, help="where the content store lives (default .frontier/run)")
+    show.set_defaults(func=_cmd_show)
 
     report = sub.add_parser("report", help="attribution reports over recorded runs")
     report.add_argument("--task", default="circle_packing")

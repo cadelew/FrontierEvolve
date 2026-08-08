@@ -1354,3 +1354,75 @@ async def ablation_cells(
         )
         for r in rows
     ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TimelineRow:
+    """One scored candidate of a run, in the order it was produced."""
+
+    candidate_id: uuid.UUID
+    ordinal: int
+    score: float
+    is_new_best: bool
+    mode: str | None
+    cost_usd: decimal.Decimal | None
+
+
+async def run_timeline(
+    cx: psycopg.AsyncConnection[DictRow],
+    run_id: uuid.UUID,
+    *,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+) -> list[TimelineRow]:
+    """Every scored candidate of a run in creation order, flagged where it
+    advanced the best score.
+
+    The retrieval half of keeping a lineage graph at all: the run reports a
+    single best number, and reconstructing *when* the search moved -- and
+    which program did it -- otherwise meant writing ad-hoc SQL every time.
+    """
+    running = "MAX" if direction is MetricDirection.MAXIMIZE else "MIN"
+    better = ">" if direction is MetricDirection.MAXIMIZE else "<"
+    rows = await (
+        await cx.execute(
+            f"""
+            WITH scored AS (
+                SELECT DISTINCT ON (c.id) c.id, c.created_at,
+                       (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+                  FROM candidate c
+                  JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+                  JOIN evaluation e ON e.id = ev.dst_id
+                 WHERE c.run_id = %(run_id)s AND e.task_name = %(task_name)s AND e.stage = %(stage)s
+                   AND e.status = 'ok' AND e.metrics ? %(metric)s
+                 ORDER BY c.id, score {"DESC" if direction is MetricDirection.MAXIMIZE else "ASC"}
+            ), ranked AS (
+                SELECT id, created_at, score,
+                       row_number() OVER (ORDER BY created_at) AS ordinal,
+                       {running}(score) OVER (ORDER BY created_at
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior_best
+                  FROM scored
+            )
+            SELECT r.id, r.ordinal, r.score,
+                   (r.prior_best IS NULL OR r.score {better} r.prior_best) AS is_new_best,
+                   a.mode, a.cost_usd
+              FROM ranked r
+              LEFT JOIN action a ON a.candidate_id = r.id AND a.kind = 'generate'
+             ORDER BY r.ordinal
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage, "metric": metric},
+        )
+    ).fetchall()
+    return [
+        TimelineRow(
+            candidate_id=r["id"],
+            ordinal=r["ordinal"],
+            score=r["score"],
+            is_new_best=bool(r["is_new_best"]),
+            mode=r["mode"],
+            cost_usd=r["cost_usd"],
+        )
+        for r in rows
+    ]

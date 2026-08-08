@@ -458,11 +458,19 @@ class PromptBuilder:
     as a silent cache miss rather than as an error.
     """
 
-    def __init__(self, *, task_name: str, contract: str) -> None:
+    def __init__(self, *, task_name: str, contract: str, environment: str | None = None) -> None:
         self.task_name = task_name
         self.contract = contract.strip()
+        # Environment goes in the *stable* prefix: it is byte-identical for
+        # every call of a run, so it is cached rather than re-sent, and a
+        # model that has to guess what is importable wastes whole calls.
+        if environment is None:
+            from frontier.sandbox.environment import describe_environment
+
+            environment = describe_environment()
         self._stable = (
             f"# Task: {self.task_name}\n\n{self.contract}",
+            environment.strip(),
             DIFF_FORMAT_SPEC.strip(),
             _failure_guidance(),
             WORKED_CYCLE.strip(),
@@ -512,7 +520,10 @@ class PromptBuilder:
             lines.append(
                 f"IMPORTANT: the last {feedback.stalled_for} attempts have failed to beat the best score{best}. "
                 "Recent attempts have all been variations on one approach. Do not tune this program further -- "
-                "the remaining gain is not in its parameters. Propose a structurally different method."
+                "the remaining gain is not in its parameters. Propose a structurally different method. "
+                "If the current program constructs a solution by placing elements one at a time, consider "
+                "instead solving for all of the free variables simultaneously with a numerical optimizer "
+                "under explicit constraints -- `scipy.optimize` is available."
             )
         if feedback.program_output:
             lines.append("")

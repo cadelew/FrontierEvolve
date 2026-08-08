@@ -20,8 +20,13 @@ dev = [
     "ruff>=0.9",
     "types-psutil>=6",
 ]
+# Available to *candidate programs* inside the sandbox, not to the engine.
+# AlphaEvolve's and OpenEvolve's circle-packing results both come from
+# formulating the problem as constrained numerical optimization (SLSQP), so a
+# benchmark that forbids these libraries is not measuring the same thing.
 numpy = [
     "numpy>=1.26",
+    "scipy>=1.11",
 ]
 wandb = [
     "wandb>=0.18",
