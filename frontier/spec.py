@@ -182,6 +182,12 @@ class TaskSpec:
     """The axes of a MAP-Elites grid over this task's candidates. Empty means
     no grid -- a task opts in by declaring these, and nothing about M1's
     best-so-far behaviour changes for a task that doesn't."""
+    promotion_repeats: int = 1
+    """Fresh scoring-stage evaluations required before a would-be global best
+    can become a selectable parent. One preserves the inexpensive default."""
+    max_promotion_score_spread: float | None = None
+    """Maximum absolute range across promotion repeats. None disables the
+    stability gate; a task that sets it must request at least two repeats."""
 
     def __post_init__(self) -> None:
         if self.normalization not in ("ast", "exact"):
@@ -204,6 +210,13 @@ class TaskSpec:
         for d in self.descriptors:
             if d.stage is not None:
                 self.stage(d.stage)  # raises KeyError with a useful message if unknown
+        if self.promotion_repeats < 1:
+            raise ValueError(f"task {self.name!r}: promotion_repeats must be >= 1")
+        if self.max_promotion_score_spread is not None:
+            if self.max_promotion_score_spread < 0:
+                raise ValueError(f"task {self.name!r}: max_promotion_score_spread must be >= 0")
+            if self.promotion_repeats < 2:
+                raise ValueError(f"task {self.name!r}: a promotion spread requires promotion_repeats >= 2")
 
     def metric_direction(self, name: str) -> MetricDirection:
         for m in self.metrics:
