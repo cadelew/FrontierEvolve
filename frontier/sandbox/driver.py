@@ -61,6 +61,8 @@ import sys
 import time
 import traceback
 import types
+from collections.abc import Callable
+from typing import Any
 
 from frontier.sandbox.rlimits import apply_rlimits
 
@@ -208,11 +210,11 @@ class CandidateProxy:
             self.close()
             raise RuntimeError(f"invalid candidate worker handshake: {ready!r}")
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Callable[..., Any]:
         if name.startswith("_"):
             raise AttributeError(name)
 
-        def call(*args, **kwargs):
+        def call(*args: Any, **kwargs: Any) -> Any:
             try:
                 _write_frame(self._to_worker, {"name": name, "args": list(args), "kwargs": kwargs})
                 response = _read_frame(self._from_worker)

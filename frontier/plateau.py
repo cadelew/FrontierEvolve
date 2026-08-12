@@ -12,7 +12,7 @@ import enum
 import json
 import pathlib
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from frontier.approach import ApproachCredit
@@ -136,7 +136,7 @@ def pick_diversify_approach(
     reserved: Mapping[uuid.UUID, int],
     owns_global_best: Mapping[uuid.UUID, bool],
     best_improvements: Mapping[uuid.UUID, int],
-    ucb_fallback,
+    ucb_fallback: Callable[[list[uuid.UUID]], uuid.UUID],
 ) -> uuid.UUID | None:
     pool = list(candidates)
     if not pool:
