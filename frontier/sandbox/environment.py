@@ -1,26 +1,12 @@
-"""What a candidate program can import.
+"""Facts about the candidate runtime.
 
-A model writing a candidate has no way to know what is installed. It can
-guess, and a wrong guess costs a whole call: the import fails, the driver
-reports `candidate_import_error`, and the candidate scores nothing.
+The prompt intentionally does not enumerate installed packages. Availability
+is discoverable by attempting an import and reading typed failure feedback;
+listing packages ahead of time would turn the environment into a menu and
+make a claimed algorithmic discovery dependent on an authored hint.
 
-The circle-packing task made that concrete and expensive. Its contract said
-"Pure Python plus the standard library", so no candidate ever tried
-`scipy.optimize` -- and posing the packing as a constrained optimization
-with SLSQP is precisely what both AlphaEvolve and OpenEvolve used to reach
-2.635. Three runs plateaued at 2.62 against a ceiling the task itself had
-imposed.
-
-The fix is not to name scipy in that task's prose, which would only move
-the hardcoding somewhere else and teach the system nothing. It is to tell
-every model, on every task, what is actually importable -- read from the
-environment rather than curated by hand. Install a package and the next
-prompt knows about it.
-
-This is the *proactive* half. The reactive half already worked: a failed
-import surfaces as a typed failure whose signature carries the
-`ModuleNotFoundError` verbatim, so a model that guesses wrong is told
-exactly what was missing and can adapt on the next attempt.
+`importable_packages` remains useful to the sandbox allow-list and diagnostics
+but is never rendered into model context.
 """
 
 from __future__ import annotations
@@ -107,9 +93,9 @@ def _engine_closure() -> set[str]:
 def importable_packages() -> tuple[tuple[str, str], ...]:
     """Third-party top-level modules a candidate can import, with versions.
 
-    Sorted, deduplicated, and cached: this goes into the prompt's *stable*
-    prefix, so it must be byte-identical across every call of a run or it
-    would invalidate the prompt cache on every request.
+    Sorted, deduplicated, and cached for diagnostics. The inventory is never
+    included in model prompts: candidates learn about unavailable imports only
+    from exact evaluation failures.
 
     Read from installed distribution metadata rather than by attempting
     imports -- importing arbitrary packages here would execute their
@@ -135,19 +121,11 @@ def importable_packages() -> tuple[tuple[str, str], ...]:
 
 
 def describe_environment() -> str:
-    """The prompt-facing statement of what is available.
-
-    Deliberately says nothing about *when* to use any of it. Which library
-    suits a problem is the search's job to discover; this only removes the
-    excuse that it could not have known the library was there.
-    """
-    packages = importable_packages()
+    """Stable, capability-neutral facts shown to every candidate author."""
     version = f"{sys.version_info.major}.{sys.version_info.minor}"
-    if not packages:
-        return f"## Available to import\n\nPython {version} and its standard library. No third-party packages."
-    listed = ", ".join(f"`{name}` ({ver})" for name, ver in packages)
     return (
-        f"## Available to import\n\n"
-        f"Python {version} and its standard library, plus these installed packages: {listed}.\n\n"
-        "Importing anything not listed fails the candidate outright, so check this list rather than guessing."
+        "## Runtime environment\n\n"
+        f"Candidate programs run on Python {version}. Third-party modules may be present, but their names are not "
+        "listed: choose imports from your own plan. An unavailable import is reported with its exact error.\n\n"
+        "The sandbox has no network access, cannot create subprocesses, and cannot read project or evaluator files."
     )

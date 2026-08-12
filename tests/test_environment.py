@@ -1,11 +1,4 @@
-"""What candidates are told they can import.
-
-The circle-packing task spent three runs and roughly $11 plateaued against
-a ceiling its own contract imposed: "Pure Python plus the standard library"
-meant no candidate ever tried `scipy.optimize`, which is exactly what both
-AlphaEvolve and OpenEvolve used to reach 2.635. These pin the mechanism
-that replaced that hardcoded prose.
-"""
+"""Environment discovery stays available to the engine, not the prompt."""
 
 from frontier.llm.prompt import PromptBuilder
 from frontier.sandbox.environment import (
@@ -72,18 +65,20 @@ def test_version_specifiers_are_stripped_from_names():
 
 
 def test_the_environment_reaches_the_cached_prefix_not_the_volatile_part():
-    """Byte-identical on every call of a run, so it belongs in the half that
-    is cached rather than re-sent."""
+    """Only the blind, byte-stable environment policy reaches the prompt."""
     builder = PromptBuilder(task_name="circle_packing", contract="(contract)")
     stable = "\n".join(builder.stable_prefix())
-    assert "Available to import" in stable
-    assert "scipy" in stable
+    assert "Runtime environment" in stable
+    assert "Third-party modules may be present" in stable
+    assert "Available to import" not in stable
+    assert "scipy" not in stable
+    assert "numpy" not in stable
 
 
 def test_a_task_no_longer_has_to_name_its_libraries():
-    """The point of the mechanism: the listing comes from the environment,
-    so a contract that says nothing about libraries still gets an accurate
-    one, and installing a package updates every task at once."""
+    """A task that says nothing about libraries receives no hidden inventory."""
     builder = PromptBuilder(task_name="anything", contract="a contract mentioning no libraries at all")
     stable = "\n".join(builder.stable_prefix())
-    assert "numpy" in stable
+    assert "Third-party modules may be present" in stable
+    assert "numpy" not in stable
+    assert "scipy" not in stable
