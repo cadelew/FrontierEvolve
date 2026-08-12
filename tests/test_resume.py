@@ -24,7 +24,9 @@ from frontier.graph import queries as q
 from frontier.llm.fake import MutatingAdapter
 from frontier.llm.routing import Tier
 from frontier.run import execute_run, seed_program
+from frontier.spec import MetricSpec
 from frontier.store import ContentStore
+from frontier.types import MetricDirection
 
 pytestmark = [pytest.mark.db, pytest.mark.timeout(60)]
 
@@ -172,11 +174,18 @@ async def test_resume_rebuilds_the_gate_so_it_will_not_re_admit_a_seen_program(g
 
 
 async def test_a_resumed_run_carries_the_archive_forward_rather_than_starting_over(graph, tmp_path):
-    first = await _run(graph, tmp_path, max_candidates=15)
+    import_task = dataclasses.replace(
+        SPEC,
+        metrics=(MetricSpec("imported", MetricDirection.MAXIMIZE),),
+        descriptors=(),
+        promotion_repeats=1,
+        max_promotion_score_spread=None,
+    )
+    first = await _run(graph, tmp_path, max_candidates=15, task=import_task)
     assert first.archive_size >= 1
     assert first.best_score is not None
 
-    second = await _run(graph, tmp_path, resume_run_id=first.run_id, max_candidates=40)
+    second = await _run(graph, tmp_path, resume_run_id=first.run_id, max_candidates=40, task=import_task)
 
     assert second.archive_size >= first.archive_size, "the archive shrank across a resume"
     assert second.best_score is not None

@@ -80,7 +80,7 @@ async def test_every_rejection_is_typed_and_none_are_unhandled(graph, tmp_path):
     """The M1 criterion. `generate_failures` counts tasks that raised out of
     the loop; a gate rejection is a handled outcome and is counted separately."""
     report = await _run(graph, tmp_path)
-    assert report.generate_failures == 0
+    assert report.generate_failures == 0, report.controller_errors
     for reason in report.gate_rejections:
         assert isinstance(reason, str) and reason
 
@@ -203,7 +203,7 @@ async def test_the_budget_is_a_hard_stop(graph, tmp_path):
         config=_config(max_candidates=100_000, budget_usd=decimal.Decimal("0.002")),
     )
     assert report.summary.stop_reason is StopReason.BUDGET_EXHAUSTED
-    assert report.summary.spent_usd >= decimal.Decimal("0.002")
+    assert report.summary.spent_usd <= decimal.Decimal("0.002")
     assert report.summary.candidates_evaluated < 1000
 
 
@@ -384,7 +384,7 @@ async def test_m2_criteria_are_reported_with_their_numbers(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas2"),
         allowed_tiers=_CHEAP,
         cache_namespace="assert-m2",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,

@@ -215,7 +215,7 @@ async def test_a_real_run_records_lineage_and_inspiration(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="lineage",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         install_signal_handlers=False,
         skip_preflight=True,
     )
@@ -269,7 +269,7 @@ async def test_stored_candidates_rebuild_to_programs_that_still_parse(graph, tmp
         store=store,
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="lineage2",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         install_signal_handlers=False,
         skip_preflight=True,
     )
@@ -397,7 +397,7 @@ async def test_a_run_with_top_k_records_the_recipe_and_shows_multiple_programs(g
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="topk",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,
@@ -463,7 +463,7 @@ async def test_a_real_run_can_be_attributed_back_to_its_recipe(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="attribution",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,
@@ -481,7 +481,7 @@ async def test_a_real_run_can_be_attributed_back_to_its_recipe(graph, tmp_path):
             run_id=report.run_id,
             task_name=SPEC.name,
             metric=SPEC.metrics[0].name,
-            stage="s0_import",
+            stage="s1_smoke",
             direction=SPEC.metric_direction(SPEC.metrics[0].name),
         )
 
@@ -540,7 +540,7 @@ async def test_an_empty_archive_falls_back_to_the_seed_with_no_parent(graph, tmp
         work_root=pathlib.Path(tmp_path),
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=_NeverSelects(),
     )
     assert isinstance(harness.archive, Archive)  # sanity: the archive exists even though it will stay empty
@@ -622,7 +622,7 @@ async def test_feedback_carries_the_scoring_stages_measured_runtime(graph, tmp_p
     result = await harness.evaluate(job)
     harness.on_evaluated(job, result)
 
-    fb = harness.last_feedback
+    fb = harness.feedback_by_candidate[candidate_id]
     assert fb is not None and fb.score is not None
     assert fb.timeout_s == SPEC.stage(scoring_stage).timeout_s
     assert fb.duration_s is not None and fb.duration_s > 0
@@ -668,7 +668,7 @@ async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_bes
         work_root=pathlib.Path(tmp_path),
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
     )
     await harness.seed()
     assert harness.best_score is not None
@@ -694,8 +694,7 @@ async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_bes
     )
 
     assert harness.best_score == running_best, "a worse candidate must not become the running best"
-    assert harness.last_feedback is not None
-    assert harness.last_feedback.score != running_best, (
+    assert harness.feedback_by_candidate[candidate_id].score != running_best, (
         "feedback must report this candidate's own score, not the archive's running best"
     )
 
@@ -732,7 +731,7 @@ async def test_a_real_run_writes_combines_edges_for_recombine_candidates(graph, 
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="recombine",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,
@@ -789,7 +788,7 @@ async def test_combines_is_not_written_for_other_modes(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="no-combine-leak",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,

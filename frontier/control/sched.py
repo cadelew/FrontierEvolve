@@ -92,7 +92,11 @@ def quality_gain(admission: Admission) -> float:
 
 
 def reward_for(*, admission: Admission, action_cost: decimal.Decimal, reference_cost: decimal.Decimal | None) -> float:
-    """Reward is the gain achieved, scaled by relative cost efficiency.
+    """Legacy archive-quality diagnostic scaled by relative cost efficiency.
+
+    The live controller credits direct-parent score effects instead. This
+    helper remains for historical reports and compatibility tests that
+    interpret old action rows.
 
     The cost half is unchanged and is still the economic argument of
     [docs/plan.md:263](docs/plan.md:263): the cheapest arm scores full marks
@@ -166,29 +170,10 @@ class DiscountedUCB:
     epsilon-branch's random draw happens to land on the same arm UCB would
     have picked anyway.
 
-    `c=0.05`, not UCB1's textbook `c=1.0` -- measured twice, not assumed.
-
-    `reward_for`'s reward is 0 on every pull that isn't admitted, so an arm's
-    discounted mean tracks its admission rate, which R2 already found runs a
-    few percent on real tasks (docs/plan.md's R2, and PR4's measured 3-4%).
-    At `c=1.0`, the exploration bonus `c*sqrt(log(N)/n)` (order ~0.1-0.2 at
-    the pull counts a real run reaches) dwarfs mean-reward gaps that size and
-    the index stops discriminating -- confirmed against ModeBiasedAdapter,
-    where `c=1.0` picked the actual best mode in roughly half of repeated
-    trials (barely better than chance among three arms) and `c=0.2` in the
-    large majority. That set `c=0.2` at M3.
-
-    Grading the reward then moved the scale again. A boolean admission paid
-    1.0; a graded one pays `NOVELTY_CREDIT` (0.25) for the common
-    empty-cell case, so typical rewards shrank roughly fourfold while the
-    exploration bonus did not -- and the M3 convergence criterion started
-    failing, at 37.3% for the busiest arm against a 38.3% bar. Re-swept
-    against the same ModeBiasedAdapter harness (both known-best directions,
-    120 candidates): c=0.2 concentrated the winner at 44%/43%, c=0.1 at
-    48%/46%, c=0.05 at 53%/51%, c=0.02 at 68%/61%, all four picking the
-    correct mode. `c=0.05` is 0.2 scaled by the same factor the reward
-    scale moved, and it restores a comfortable margin without the
-    near-greedy behaviour of 0.02.
+    The run harness supplies a direction-aware, clipped score effect versus
+    the direct code parent, normalized per dollar. Archive-cell novelty is
+    deliberately absent from this optimization reward; it is enforced by
+    the separate diversity floor.
     """
 
     def __init__(
@@ -318,7 +303,9 @@ def build_scheduler(name: str, *, allowed_tiers: frozenset[Tier]) -> DiscountedU
     `allowed_tiers`, which is also what makes a single-tier run degrade to a
     clean mode-only bandit -- the milestone's own stated validation case.
 
-    DEBUG is excluded from the arm set for the same reason it's excluded from
+    IDEATE is scheduled by the approach population's quota and DEBUG by its
+    exact-failure retry queue; both are excluded from the bandit for the same
+    reason DEBUG was previously excluded from
     `_COLD_START_MODES`: it needs the failure-retry loop, which is M4.
     """
     if name == "static":
