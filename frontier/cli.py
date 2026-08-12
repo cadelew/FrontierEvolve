@@ -165,6 +165,11 @@ async def _run(args: argparse.Namespace) -> int:
             no_memo=args.no_memo,
             plateau_patience=args.plateau_patience,
             plateau_stop=args.plateau_stop,
+            plateau_policy=args.plateau_policy,
+            campaign_name=None if args.cold else args.campaign,
+            cold=args.cold,
+            initial_approaches=args.initial_approaches,
+            reideate_after=args.reideate_after,
         )
     finally:
         await graph.close()
@@ -188,7 +193,12 @@ def _print_report(report: RunReport, *, assert_m1: bool, assert_m2: bool = False
     print(f"wall         {s.wall_s:.1f}s")
     print(f"spent        ${s.spent_usd}")
     print()
-    print(f"admitted     {report.admitted}")
+    print(f"generated    {report.generated_children} children")
+    print(f"imported     {report.imported_roots} campaign roots")
+    print(f"ideation     {report.ideation_calls} calls")
+    print(f"promotion    {report.promotion_rechecks} fresh rechecks")
+    print(f"reservations {report.budget_reservations} requests, ${report.budget_reservation_peak} peak reserved")
+    print(f"admitted     {report.admitted} programs including roots")
     print(f"evaluated    {s.candidates_evaluated}")
     print(f"subprocesses {report.subprocess_count}")
     print(f"memo hits    {report.cache_hits}")
@@ -357,6 +367,7 @@ async def _ablate(args: argparse.Namespace) -> int:
                     scheduler=scheduler,
                     no_memo=cfg.no_memo,
                     ablation_label=label,
+                    cold=True,
                 )
                 best = f"{report.best_score:.6g}" if report.best_score is not None else "n/a"
                 print(
@@ -393,10 +404,15 @@ def _print_ablation_summary(rows: list[Any]) -> None:
 
 
 async def _report(args: argparse.Namespace) -> int:
-    if not args.recipes and not args.strategies and not args.ablation and not args.equal_n:
-        raise SystemExit(
-            "frontier report needs a report type, e.g. --recipes, --strategies, --ablation, or --equal-n N"
-        )
+    if (
+        not args.recipes
+        and not args.strategies
+        and not args.ablation
+        and not args.equal_n
+        and not args.approaches
+        and not args.wishlist
+    ):
+        raise SystemExit("frontier report needs a report type, e.g. --approaches, --wishlist, --recipes, or --ablation")
 
     from bench.registry import resolve
     from frontier.graph import queries as q
@@ -445,6 +461,10 @@ async def _report(args: argparse.Namespace) -> int:
                     stage=task.scoring_stage,
                     direction=task.metric_direction(metric),
                 )
+            if args.approaches or args.wishlist:
+                approach_rows = await q.approach_stats(cx, task_name=task.name, run_id=run_id)
+            if args.wishlist:
+                import_signatures = await q.import_failure_signatures(cx, task_name=task.name, run_id=run_id)
     finally:
         await graph.close()
 
@@ -454,15 +474,52 @@ async def _report(args: argparse.Namespace) -> int:
         if args.recipes:
             print()
         _print_strategy_stats(strategy_rows)
-    if args.ablation:
+    if args.approaches:
         if args.recipes or args.strategies:
+            print()
+        _print_approach_stats(approach_rows)
+    if args.wishlist:
+        if args.recipes or args.strategies or args.approaches:
+            print()
+        _print_wishlist(approach_rows, import_signatures)
+    if args.ablation:
+        if args.recipes or args.strategies or args.approaches or args.wishlist:
             print()
         _print_ablation_summary(ablation_rows)
     if args.equal_n:
-        if args.recipes or args.strategies or args.ablation:
+        if args.recipes or args.strategies or args.approaches or args.wishlist or args.ablation:
             print()
         _print_equal_n(equal_n_rows)
     return 0
+
+
+def _print_approach_stats(rows: list[Any]) -> None:
+    if not rows:
+        print("no approaches recorded for this scope")
+        return
+    print(f"{'approach':<32}{'tries':>7}{'pass':>8}{'effect':>11}{'conf':>8}{'cost':>10}{'inherited':>11}")
+    for row in rows:
+        print(
+            f"{row.title[:31]:<32}{row.attempts:>7}{row.pass_rate:>8.1%}{row.effect:>11.4f}"
+            f"{row.confidence:>8.1%}{float(row.cost_usd):>10.4f}{row.inherited_usage:>11}"
+        )
+
+
+def _print_wishlist(rows: list[Any], signatures: list[str]) -> None:
+    from collections import Counter
+
+    from frontier.approach import missing_module
+
+    modules = Counter(filter(None, (missing_module(signature) for signature in signatures)))
+    capabilities = Counter(capability for row in rows for capability in row.required_capabilities)
+    if not modules and not capabilities:
+        print("wishlist is empty")
+        return
+    print("human-reviewed wishlist (nothing here is installed automatically)")
+    for name, count in modules.most_common():
+        print(f"  missing module      {name:<32} {count}")
+    for name, count in capabilities.most_common():
+        print(f"  requested capability {name:<31} {count}")
 
 
 def _print_equal_n(rows: list[Any]) -> None:
@@ -624,6 +681,30 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--base-url", default=None, help="override the provider's default API base URL")
     run.add_argument("--cassette", default=None)
     run.add_argument("--cache-namespace", default="")
+    run.add_argument(
+        "--campaign",
+        default="default",
+        metavar="NAME",
+        help="persistent approach/program campaign to inherit from (default: default)",
+    )
+    run.add_argument(
+        "--cold",
+        action="store_true",
+        help="start with no campaign approaches or programs; used for independent benchmark seeds",
+    )
+    run.add_argument(
+        "--initial-approaches",
+        type=int,
+        default=12,
+        help="number of independently planned approaches at startup; must be a multiple of three",
+    )
+    run.add_argument(
+        "--reideate-after",
+        type=int,
+        default=20,
+        metavar="N",
+        help="generate six new evidence-driven approaches after N candidates without a confirmed best",
+    )
     run.add_argument("--stages", nargs="*", default=None)
     run.add_argument(
         "--recipe",
@@ -643,17 +724,24 @@ def build_parser() -> argparse.ArgumentParser:
         default="static",
         choices=["static", "bandit"],
         help="static (default) is M1/M2's round-robin mode + fixed tier table, unchanged. bandit picks "
-        "(mode, tier) jointly per generate call via a discounted UCB bandit, rewarded by archive "
-        "admission per dollar.",
+        "(mode, tier) jointly per generate call via a discounted UCB bandit, rewarded by the "
+        "candidate's direction-aware score effect versus its direct parent per dollar.",
     )
     run.add_argument(
         "--plateau-patience",
         type=int,
         default=None,
         metavar="N",
-        help="after N candidates with no new global best, force one EXPLORE at the strongest allowed tier "
-        "with a widened context. Off by default; needs --scheduler bandit. This is the only mechanism that "
-        "reacts to the search stalling rather than applying a fixed reservation throughout.",
+        help="after N candidates with no new global best, fire a one-cycle search-control escape "
+        "(demote champion basin(s), prefer neglected approaches, RECOMBINE or EXPLORE, re-ideate). "
+        "Works with approaches and with static or bandit scheduling. Off by default.",
+    )
+    run.add_argument(
+        "--plateau-policy",
+        choices=["auto", "review"],
+        default="auto",
+        help="what --plateau-patience does: auto runs the diversify escape immediately; review writes a "
+        "plateau card under the work root and blocks new generates until a decision file appears.",
     )
     run.add_argument(
         "--plateau-stop",
@@ -766,6 +854,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="strategy_stats -- recipe_attribution generalized to (mode, tier, recipe), the scheduler's own "
         "credit-assignment table",
+    )
+    report.add_argument("--approaches", action="store_true", help="approach attempts and parent-relative credit")
+    report.add_argument(
+        "--wishlist",
+        action="store_true",
+        help="missing imports and requested capabilities for human review; never installs anything",
     )
     report.add_argument(
         "--ablation",
