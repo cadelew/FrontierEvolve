@@ -492,3 +492,45 @@ async def test_candidate_cannot_read_its_stage_shard_or_seed_off_disk(tmp_path, 
     # And the values themselves never appear anywhere the candidate reached.
     assert "held-out-shard-name" not in signature
     assert "4242" not in signature
+
+
+async def test_candidate_cannot_read_evaluator_source(tmp_path, runner):
+    evaluator = _evaluator_calling_solve(tmp_path)
+    candidate = _write(
+        tmp_path / "candidate.py",
+        f"def solve(n):\n    return len(open({str(evaluator)!r}).read())\n",
+    )
+    result = await runner.evaluate(
+        candidate_path=candidate,
+        evaluator_path=evaluator,
+        stage=StageSpec(name="s0", timeout_s=10.0),
+        shard_id="default",
+        seed=0,
+    )
+    assert result.status is EvalStatus.FAILED
+    assert result.failure_kind is FailureKind.CRASH
+
+
+@pytest.mark.parametrize("protected_name", ["synthetic-secret", "holdout"])
+async def test_candidate_cannot_read_workspace_secrets(tmp_path, runner, protected_name):
+    if protected_name == "synthetic-secret":
+        protected = tmp_path / "outside-scratch" / "secret.txt"
+        protected.parent.mkdir()
+        protected.write_text("test-only-secret")
+    else:
+        protected = pathlib.Path.cwd() / "bench/tasks/circle_packing/holdout.py"
+        assert protected.exists(), f"test fixture path is missing: {protected}"
+    candidate = _write(
+        tmp_path / "candidate.py",
+        f"def solve(n):\n    return len(open({str(protected)!r}).read())\n",
+    )
+    evaluator = _evaluator_calling_solve(tmp_path)
+    result = await runner.evaluate(
+        candidate_path=candidate,
+        evaluator_path=evaluator,
+        stage=StageSpec(name="s0", timeout_s=10.0),
+        shard_id="default",
+        seed=0,
+    )
+    assert result.status is EvalStatus.FAILED
+    assert result.failure_kind is FailureKind.CRASH
