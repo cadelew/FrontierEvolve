@@ -118,29 +118,30 @@ async def test_a_slow_evaluation_does_not_block_the_others():
     assert "c0" in harness.completion_order
 
 
-async def test_the_sampler_keeps_working_while_an_evaluation_is_in_flight():
-    """Sampling runs ahead of evaluation rather than lock-stepping with it."""
-    observed = {"overlap": False}
+async def test_speculation_is_limited_to_one_evaluator_wave():
+    """The paid stale backlog never exceeds one evaluator-width wave."""
+    observed = {"peak_ready": 0}
     harness = Harness(gen_latency=0.02, eval_latency=0.3, batch=1)
-
+    controller = _controller(harness, _cfg(max_candidates=8))
     original = harness.evaluate
 
     async def watched(job):
-        if harness.gen_in_flight > 0:
-            observed["overlap"] = True
+        observed["peak_ready"] = max(observed["peak_ready"], len(controller.ready))
         return await original(job)
 
     harness.evaluate = watched
-    await _controller(harness, _cfg(max_candidates=8)).run()
-    assert observed["overlap"], "no sampling happened while an evaluation was running"
+    controller._evaluate = watched
+    await controller.run()
+    assert observed["peak_ready"] <= controller.cfg.evaluator_concurrency
 
 
-async def test_both_pools_reach_their_independent_targets():
+async def test_sampler_admission_respects_the_single_wave_width():
     harness = Harness(gen_latency=0.05, eval_latency=0.05)
     cfg = _cfg(max_candidates=40, sampler_concurrency=4, evaluator_concurrency=3)
     summary = await _controller(harness, cfg).run()
 
-    assert summary.sampler.max_in_flight == 4
+    assert summary.sampler.max_in_flight <= 3
+    assert summary.candidates_admitted == 40
     # The evaluator pool admits P+2, but the gate holds concurrency to P.
     assert harness.max_eval_in_flight <= 3
 
@@ -311,7 +312,7 @@ async def test_max_candidates_counts_admissions():
     harness = Harness(batch=2)
     summary = await _controller(harness, _cfg(max_candidates=10)).run()
     assert summary.stop_reason is StopReason.MAX_CANDIDATES
-    assert summary.candidates_admitted >= 10
+    assert summary.candidates_admitted == 10
 
 
 async def test_wall_clock_stop():
