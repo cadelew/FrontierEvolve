@@ -156,6 +156,14 @@ class AnthropicAdapter:
     def model_for(self, tier: Tier) -> str:
         return TIER_MODELS[tier]
 
+    def maximum_request_cost(self, parts: PromptParts, tier: Tier) -> decimal.Decimal:
+        # One character per token is deliberately conservative for input;
+        # output is bounded mechanically by max_tokens.
+        return cost_of(
+            self.model_for(tier),
+            Usage(input_tokens=len(parts.stable_text) + len(parts.volatile_text), output_tokens=self.max_tokens),
+        )
+
     async def propose(self, *, parts: PromptParts, mode: Mode, tier: Tier) -> Proposal:
         body = shape_request(tier=tier, parts=parts, max_tokens=self.max_tokens, effort=self.effort)
         started = time.monotonic()

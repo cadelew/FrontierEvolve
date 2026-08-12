@@ -15,6 +15,7 @@ run rather than from whenever someone remembers to start collecting.
 from __future__ import annotations
 
 import dataclasses
+import decimal
 import uuid
 
 from frontier.llm.adapter import Adapter, AdapterError, Proposal, RateLimited, RefusalError
@@ -36,6 +37,7 @@ class GenerateJob:
     # discard half of that decision. None preserves M1/M2 behaviour: the
     # router picks tier from `mode` and `attempt` alone.
     tier: Tier | None = None
+    approach_text: str | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -88,7 +90,12 @@ class Generator:
                 )
             tier = shed
 
-        parts = self.builder.build(parents=job.parents, mode=job.mode, feedback=job.feedback)
+        parts = self.builder.build(
+            parents=job.parents,
+            mode=job.mode,
+            feedback=job.feedback,
+            approach_text=job.approach_text,
+        )
 
         try:
             proposal = await self.adapter.propose(parts=parts, mode=job.mode, tier=tier)
@@ -111,3 +118,16 @@ class Generator:
             self.store.put_text(proposal.text)
 
         return GenerateOutcome(job, tier, proposal, None, job.parent_ids)
+
+    def maximum_cost(self, job: GenerateJob, tier: Tier) -> decimal.Decimal:
+        """Conservative request cap used for concurrent budget reservations."""
+        parts = self.builder.build(
+            parents=job.parents,
+            mode=job.mode,
+            feedback=job.feedback,
+            approach_text=job.approach_text,
+        )
+        estimator = getattr(self.adapter, "maximum_request_cost", None)
+        if estimator is None:
+            return decimal.Decimal(0)
+        return estimator(parts, tier)

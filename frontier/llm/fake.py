@@ -94,6 +94,9 @@ class ScriptedAdapter:
     async def count_prefix_tokens(self, parts: PromptParts, tier: Tier) -> int:
         return self.prefix_tokens
 
+    def maximum_request_cost(self, parts: PromptParts, tier: Tier) -> decimal.Decimal:
+        return cost_of(TIER_MODELS[tier], self.usage or Usage(input_tokens=100, output_tokens=50))
+
 
 class RecordingAdapter:
     """Passes through to a real adapter and captures what came back."""
@@ -213,6 +216,19 @@ class MutatingAdapter:
 
     async def propose(self, *, parts: PromptParts, mode: Mode, tier: Tier) -> Proposal:
         self.calls += 1
+        if mode is Mode.IDEATE:
+            payload = [
+                {
+                    "title": f"Synthetic approach {self.calls}-{i}",
+                    "hypothesis": "A mechanically distinct edit can exercise transformation attribution.",
+                    "mechanism": f"Apply deterministic synthetic variation {self.calls}-{i}.",
+                    "implementation_steps": ["Select the editable expression.", "Apply one bounded variation."],
+                    "required_capabilities": ["basic Python"],
+                    "risks": ["The synthetic edit may reduce the score."],
+                }
+                for i in range(3)
+            ]
+            return _proposal(json.dumps(payload), tier, parts)
         match = _PARENT_BLOCK.search(parts.volatile_text)
         if match is None:
             raise AdapterError("no parent program in the prompt")
@@ -240,6 +256,9 @@ class MutatingAdapter:
 
     async def count_prefix_tokens(self, parts: PromptParts, tier: Tier) -> int:
         return self.prefix_tokens
+
+    def maximum_request_cost(self, parts: PromptParts, tier: Tier) -> decimal.Decimal:
+        return cost_of(TIER_MODELS[tier], Usage(input_tokens=180, output_tokens=4096, cache_read_input_tokens=4200))
 
 
 class ModeBiasedAdapter:
@@ -284,6 +303,19 @@ class ModeBiasedAdapter:
 
     async def propose(self, *, parts: PromptParts, mode: Mode, tier: Tier) -> Proposal:
         self.calls += 1
+        if mode is Mode.IDEATE:
+            payload = [
+                {
+                    "title": f"Mode test approach {self.calls}-{i}",
+                    "hypothesis": "A distinct test edit may improve the synthetic objective.",
+                    "mechanism": f"Exercise mode-test variation {self.calls}-{i}.",
+                    "implementation_steps": ["Choose a parent.", "Apply the variation."],
+                    "required_capabilities": ["basic Python"],
+                    "risks": ["The variation may be inferior."],
+                }
+                for i in range(3)
+            ]
+            return _proposal(json.dumps(payload), tier, parts)
         match = _PARENT_BLOCK.search(parts.volatile_text)
         if match is None:
             raise AdapterError("no parent program in the prompt")
@@ -304,3 +336,6 @@ class ModeBiasedAdapter:
 
     async def count_prefix_tokens(self, parts: PromptParts, tier: Tier) -> int:
         return self.prefix_tokens
+
+    def maximum_request_cost(self, parts: PromptParts, tier: Tier) -> decimal.Decimal:
+        return cost_of(TIER_MODELS[tier], Usage(input_tokens=180, output_tokens=4096, cache_read_input_tokens=4200))

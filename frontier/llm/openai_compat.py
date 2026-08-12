@@ -195,6 +195,12 @@ class OpenAICompatibleAdapter:
         Anthropic model name."""
         return self.models[tier]
 
+    def maximum_request_cost(self, parts: PromptParts, tier: Tier) -> decimal.Decimal:
+        return cost_of(
+            self.model_for(tier),
+            Usage(input_tokens=len(parts.stable_text) + len(parts.volatile_text), output_tokens=self.max_tokens),
+        )
+
     def body_for(self, *, parts: PromptParts, tier: Tier) -> dict[str, Any]:
         """Pure, so the request shape can be asserted without a network call.
 

@@ -219,8 +219,9 @@ def _failure_guidance() -> str:
         FailureKind.TIMEOUT: "The program ran past its time limit. Not necessarily wrong, but too slow: reduce the work per call rather than micro-optimising.",
         FailureKind.CRASH: "The program raised while being scored. The traceback below points at the line.",
         FailureKind.WRONG_ANSWER: "The program returned something of the wrong shape or type. Re-read the required return value.",
-        FailureKind.CONSTRAINT_VIOLATION: "The program returned a well-formed answer that breaks a stated rule. This is the interesting failure: the structure is right and the geometry is wrong.",
+        FailureKind.CONSTRAINT_VIOLATION: "The program returned a well-formed answer that breaks a stated rule. The failure detail identifies the violated condition.",
         FailureKind.OOM: "The program used too much memory. Usually an accidentally quadratic allocation.",
+        FailureKind.NONDETERMINISTIC: "Repeated evaluations disagreed beyond the task's promotion tolerance.",
         FailureKind.INFRA_ERROR: "Our harness failed, not your program. You will not see this.",
     }
     lines = ["# What the failure kinds mean", ""]
@@ -406,6 +407,10 @@ small accepted improvement compounds into the next attempt.
 """
 
 MODE_INSTRUCTIONS: dict[Mode, str] = {
+    Mode.IDEATE: (
+        "Describe concrete, testable approaches as requested by the approach JSON contract. "
+        "Do not write or patch code in this mode."
+    ),
     Mode.EXPLORE: (
         "Make a structural change. Replace the approach rather than tuning it: "
         "a different algorithm, a different representation, a different idea "
@@ -496,8 +501,16 @@ class PromptBuilder:
         parents: tuple[Parent, ...],
         mode: Mode,
         feedback: EvalFeedback | None = None,
+        approach_text: str | None = None,
     ) -> PromptParts:
         volatile: list[str] = []
+
+        if approach_text:
+            volatile.append(
+                "# Selected approach\n\n"
+                "This plan was produced by the search's separate ideation population. "
+                "Implement its concrete mechanism.\n\n" + approach_text.strip()
+            )
 
         for parent in parents:
             header = f"# {parent.label}"
