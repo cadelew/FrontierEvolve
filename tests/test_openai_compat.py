@@ -268,9 +268,7 @@ def test_the_cache_split_is_read_from_deepseeks_top_level_field():
     """A provider that reports only `prompt_cache_hit_tokens` and omits the
     nested `cached_tokens` would otherwise score as a total cache miss, and
     DeepSeek's cache costs 1/50 of fresh input."""
-    usage = usage_from_openai(
-        {"prompt_tokens": 6000, "completion_tokens": 100, "prompt_cache_hit_tokens": 5800}
-    )
+    usage = usage_from_openai({"prompt_tokens": 6000, "completion_tokens": 100, "prompt_cache_hit_tokens": 5800})
     assert usage.cache_read_input_tokens == 5800
     assert usage.input_tokens == 200
 

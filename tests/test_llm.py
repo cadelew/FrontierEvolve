@@ -217,9 +217,7 @@ def test_timing_is_reported_as_measurement_not_instruction():
     """Whether a task rewards using more of its budget is the contract's
     business. This line states only what the program did, so it stays correct
     on a task where finishing early is the point."""
-    rendered = PromptBuilder._render_feedback(
-        EvalFeedback(stage="s2_full", score=1.0, duration_s=29.0, timeout_s=30.0)
-    )
+    rendered = PromptBuilder._render_feedback(EvalFeedback(stage="s2_full", score=1.0, duration_s=29.0, timeout_s=30.0))
     assert "97% of the time available" in rendered
     for nudge in ("should", "must", "try", "consider", "leaving"):
         assert nudge not in rendered.lower()
