@@ -24,7 +24,11 @@ _CANDIDATES = pathlib.Path(__file__).parent.parent / "bench" / "tasks" / "circle
 
 @pytest.fixture
 def runner(tmp_path):
-    return LocalRunner(store=ContentStore(tmp_path / "cas"), work_root=tmp_path / "work")
+    return LocalRunner(
+        store=ContentStore(tmp_path / "cas"),
+        work_root=tmp_path / "work",
+        required_symbols=SPEC.required_symbols,
+    )
 
 
 async def _run(runner, candidate: str, stage_name: str, shard: str | None = None):
@@ -46,7 +50,24 @@ async def _run(runner, candidate: str, stage_name: str, shard: str | None = None
 async def test_valid_candidate_clears_every_visible_stage(runner, stage_name):
     result = await _run(runner, "grid.py", stage_name)
     assert result.status is EvalStatus.OK, result.failure_signature
-    assert result.metric("total_radius").mean > 0
+    metric = "imported" if stage_name == "s0_import" else "total_radius"
+    assert result.metric(metric).mean > 0
+
+
+async def test_import_screening_does_not_call_pack(tmp_path, runner):
+    candidate = tmp_path / "raises.py"
+    candidate.write_text("def pack(n):\n    raise AssertionError('must not be called')\n")
+    stage = SPEC.stage("s0_import")
+    result = await runner.evaluate(
+        candidate_path=candidate,
+        evaluator_path=SPEC.evaluator_path,
+        stage=stage,
+        shard_id=stage.shard_ids[0],
+        seed=0,
+        evaluator_version=SPEC.evaluator_version,
+    )
+    assert result.status is EvalStatus.OK
+    assert result.metric("imported").mean == 1.0
 
 
 async def test_stage_two_scores_the_published_instance(runner):

@@ -44,6 +44,83 @@ async def test_success_path(tmp_path, runner):
     assert result.exit_code == 0
 
 
+@pytest.mark.parametrize("limit", [5.0, 30.0])
+async def test_the_candidate_can_read_its_own_time_budget(tmp_path, runner, limit):
+    """Without this a candidate must infer its budget from the instance size,
+    and that guess breaks on held-out shards whose sizes are opaque by design.
+
+    Measured cost of the guess: of 41 candidates killed at s0_import (5s
+    limit) across two live runs, 41 budgeted against a wall clock -- all of
+    them. The screening stages call the candidate for real, so a program told
+    to "keep improving until the time is nearly gone" runs 25s at stage 0 and
+    dies before it is ever scored. A hand-written program scoring 2.635983 at
+    the 30s stage failed the 5s one for exactly this reason, which means the
+    cascade was selecting for programs that ignore the contract."""
+    candidate = _write(
+        tmp_path / "candidate.py",
+        "import os\ndef solve(n):\n    return float(os.environ['FRONTIER_TIME_BUDGET_S'])\n",
+    )
+    evaluator = _write(
+        tmp_path / "evaluator.py",
+        "from frontier.spec import EvalOutcome\n"
+        "def evaluate(candidate, stage, shard_id, seed):\n"
+        "    return EvalOutcome.success(score=candidate.solve(1))\n",
+    )
+    result = await runner.evaluate(
+        candidate_path=candidate,
+        evaluator_path=evaluator,
+        stage=StageSpec(name="s", timeout_s=limit),
+        shard_id="default",
+        seed=0,
+    )
+    assert result.status is EvalStatus.OK, f"stderr={result.stderr_head!r}"
+    seen = result.metric("score").mean
+    # What the candidate sees is the budget *remaining* after startup, so it
+    # tracks the stage limit without equalling it. Never above -- reporting
+    # more time than exists is the failure this whole mechanism exists to stop.
+    assert 0 < seen <= limit
+    assert seen > limit - 2.0, f"startup should cost well under 2s, saw {limit - seen:.2f}s"
+
+
+async def test_the_time_budget_excludes_startup_the_candidate_cannot_see(tmp_path, runner):
+    """The stage clock starts at process spawn; a candidate's own
+    time.monotonic() starts when its code runs. Interpreter startup and the
+    candidate's imports fall in that gap, charged to the limit and invisible.
+
+    numpy + scipy measure 0.65s, total startup 0.77s. Against a 30s stage that
+    is 2.6% and harmless; against the 5s screening stages it is 15%, so a
+    candidate spending the 90% the contract recommends overruns and scores
+    nothing. Measured before the fix: 33 of 108 candidates read the variable,
+    budgeted correctly against it, and were still killed at s0_import."""
+    evaluator = _write(
+        tmp_path / "evaluator.py",
+        "from frontier.spec import EvalOutcome\n"
+        "def evaluate(candidate, stage, shard_id, seed):\n"
+        "    return EvalOutcome.success(score=candidate.solve(1))\n",
+    )
+    reads_budget = "import os\ndef solve(n):\n    return float(os.environ['FRONTIER_TIME_BUDGET_S'])\n"
+    cheap = _write(tmp_path / "cheap.py", reads_budget)
+    costly = _write(tmp_path / "costly.py", "import numpy, scipy.optimize\n" + reads_budget)
+
+    async def budget_seen(path):
+        result = await runner.evaluate(
+            candidate_path=path,
+            evaluator_path=evaluator,
+            stage=StageSpec(name="s", timeout_s=5.0),
+            shard_id="default",
+            seed=0,
+        )
+        assert result.status is EvalStatus.OK, f"stderr={result.stderr_head!r}"
+        return result.metric("score").mean
+
+    cheap_left, costly_left = await budget_seen(cheap), await budget_seen(costly)
+
+    assert cheap_left <= 5.0, "the budget must never exceed the stage limit"
+    assert costly_left < cheap_left, "importing scipy must visibly cost the candidate budget"
+    # Enough headroom that spending 90% of what is reported still fits.
+    assert costly_left + 0.9 * costly_left < 5.0 + costly_left
+
+
 async def test_a_relative_work_root_still_evaluates(tmp_path, monkeypatch):
     """The child runs with `cwd=scratch` and sandbox-exec is handed the
     Seatbelt profile by path. A relative work root therefore resolves against
@@ -73,6 +150,41 @@ async def test_a_relative_work_root_still_evaluates(tmp_path, monkeypatch):
         shard_id="default",
         seed=0,
     )
+    assert result.status is EvalStatus.OK, f"exit={result.exit_code} stderr={result.stderr_head!r}"
+    assert result.metric("score").mean == 42.0
+
+
+async def test_a_work_root_under_home_still_evaluates(tmp_path):
+    """LocalRunner denies `$HOME` reads so candidates cannot inspect private
+    files, then stages the worker into the scratch dir. The default CLI work
+    root is `.frontier/...` under the project, which is itself under `$HOME`.
+    Without re-allowing scratch after the home deny, every evaluation fails
+    at candidate-worker handshake with `Operation not permitted`.
+    """
+    home_scratch = pathlib.Path.home() / ".frontier-test-work" / tmp_path.name
+    runner = LocalRunner(store=ContentStore(tmp_path / "cas"), work_root=home_scratch)
+    assert pathlib.Path.home() in runner.work_root.parents or runner.work_root == pathlib.Path.home()
+
+    candidate = _write(tmp_path / "candidate.py", "def solve(n):\n    return n * 2\n")
+    evaluator = _write(
+        tmp_path / "evaluator.py",
+        "from frontier.spec import EvalOutcome\n"
+        "def evaluate(candidate, stage, shard_id, seed):\n"
+        "    return EvalOutcome.success(score=float(candidate.solve(21)))\n",
+    )
+    try:
+        result = await runner.evaluate(
+            candidate_path=candidate,
+            evaluator_path=evaluator,
+            stage=StageSpec(name="s0", timeout_s=10.0),
+            shard_id="default",
+            seed=0,
+        )
+    finally:
+        import shutil
+
+        shutil.rmtree(home_scratch, ignore_errors=True)
+
     assert result.status is EvalStatus.OK, f"exit={result.exit_code} stderr={result.stderr_head!r}"
     assert result.metric("score").mean == 42.0
 

@@ -69,7 +69,8 @@ async def watch_memory(pid: int, limit_bytes: int, *, poll_interval_s: float = 0
 
     while True:
         try:
-            rss = proc.memory_info().rss
+            processes = [proc, *proc.children(recursive=True)]
+            rss = sum(item.memory_info().rss for item in processes if item.is_running())
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             return
 

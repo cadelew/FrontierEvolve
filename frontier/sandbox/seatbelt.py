@@ -36,6 +36,7 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 import tempfile
+from collections.abc import Iterable
 
 _PROFILE_TEMPLATE = """\
 (version 1)
@@ -46,11 +47,20 @@ _PROFILE_TEMPLATE = """\
 ;; not by itself permit spawning further processes (see module docstring).
 (allow process-exec)
 
-;; Candidate and evaluator code share this process (see frontier/spec.py's
-;; module docstring for why) and both need to import the interpreter,
-;; stdlib, and installed packages — broad read access is the trust
-;; boundary being deliberately NOT drawn here.
+;; Python and native packages require system reads during interpreter startup.
+;; Private user data is denied explicitly below; candidate and worker sources
+;; are copied into scratch before this profile is applied.
+{read_rules}
 (allow file-read*)
+{deny_rules}
+;; Scratch must come *after* the private-data denies. SBPL last-match wins:
+;; the default CLI work root (`.frontier/...` under the project) is itself
+;; a subpath of `$HOME`, so a home deny would otherwise shadow the staged
+;; candidate worker (`Operation not permitted` at handshake). Only the
+;; scratch carve-out is restated here — replaying every read_path would
+;; also re-allow `/private/var` (pytest temps, evaluator copies) and undo
+;; the evaluator-source deny.
+(allow file-read* (subpath "{scratch_dir}"))
 
 ;; The only place this process may write.
 (allow file-write* (subpath "{scratch_dir}"))
@@ -75,18 +85,50 @@ class SeatbeltProfile:
         return ["/usr/bin/sandbox-exec", "-f", str(self.path)]
 
 
-def render_profile(scratch_dir: pathlib.Path) -> str:
+def _rule(path: pathlib.Path) -> str:
+    resolved = path.resolve()
+    escaped = str(resolved).replace("\\", "\\\\").replace('"', '\\"')
+    selector = "subpath" if resolved.is_dir() else "literal"
+    return f'(allow file-read* ({selector} "{escaped}"))'
+
+
+def _deny_rule(path: pathlib.Path) -> str:
+    resolved = path.resolve()
+    escaped = str(resolved).replace("\\", "\\\\").replace('"', '\\"')
+    selector = "subpath" if resolved.is_dir() else "literal"
+    return f'(deny file-read* ({selector} "{escaped}"))'
+
+
+def render_profile(
+    scratch_dir: pathlib.Path,
+    *,
+    read_paths: Iterable[pathlib.Path] = (),
+    deny_read_paths: Iterable[pathlib.Path] = (),
+) -> str:
     resolved = scratch_dir.resolve()
     if not resolved.is_dir():
         raise ValueError(f"scratch_dir must exist and be a directory: {scratch_dir}")
-    return _PROFILE_TEMPLATE.format(scratch_dir=str(resolved))
+    rules = [_rule(path) for path in read_paths]
+    rules.append(_rule(resolved))
+    denies = [_deny_rule(path) for path in deny_read_paths]
+    return _PROFILE_TEMPLATE.format(
+        scratch_dir=str(resolved),
+        read_rules="\n".join(sorted(set(rules))),
+        deny_rules="\n".join(sorted(set(denies))),
+    )
 
 
-def write_profile(scratch_dir: pathlib.Path, *, dest: pathlib.Path | None = None) -> SeatbeltProfile:
+def write_profile(
+    scratch_dir: pathlib.Path,
+    *,
+    dest: pathlib.Path | None = None,
+    read_paths: Iterable[pathlib.Path] = (),
+    deny_read_paths: Iterable[pathlib.Path] = (),
+) -> SeatbeltProfile:
     """Write a profile scoped to `scratch_dir`. If `dest` is omitted, a temp
     file is created and its path returned; the caller owns cleanup either
     way (`SeatbeltProfile.path.unlink()`)."""
-    text = render_profile(scratch_dir)
+    text = render_profile(scratch_dir, read_paths=read_paths, deny_read_paths=deny_read_paths)
     if dest is None:
         fd, name = tempfile.mkstemp(suffix=".sb", prefix="frontier-sandbox-")
         import os

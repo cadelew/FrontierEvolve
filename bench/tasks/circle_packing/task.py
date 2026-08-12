@@ -73,6 +73,6 @@ SPEC = TaskSpec(
         ),
     ),
     deterministic=True,
-    evaluator_version="3",  # bumped: the evaluator now also emits radius_cv/wall_contact
+    evaluator_version="4",  # stage zero is import-only; old stage-zero cache rows called pack()
     required_symbols=("pack",),
 )

@@ -5,15 +5,11 @@ code that scores a candidate program. This module defines the data shapes
 (`TaskSpec`, `StageSpec`, `MetricSpec`) and the contract an evaluator module
 must satisfy (`EvalOutcome`, the `evaluate()` function signature below).
 
-Candidate and evaluator code run in the *same* sandboxed subprocess — the
-evaluator imports the candidate module and calls into it directly, since
-that's the only practical way to score arbitrary candidate code without
-building a full RPC boundary for M0. That means OS-level isolation is
-between the sandbox and the outside world (network, filesystem, resources),
-not between candidate and evaluator within the process. The mitigation for
-a candidate reading data it shouldn't (e.g. held-out test answers) is at the
-*prompt* level — never include held-out shard contents in anything shown to
-an LLM — not at the OS level. See frontier/sandbox for the process boundary.
+Trusted evaluator code runs in a driver process and receives a proxy for the
+candidate module. Candidate import and calls execute in a separate Seatbelt
+worker over framed JSON IPC. The worker can read its source, the interpreter,
+standard library, installed packages, and scratch space; it cannot read the
+workspace, evaluator, held-out data, or driver response channel.
 """
 
 from __future__ import annotations

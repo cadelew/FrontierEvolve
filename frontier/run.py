@@ -435,7 +435,12 @@ class RunHarness:
         self.scoring_stage = scoring[-1]
         self.verification_stages = tuple(verification)
 
-        runner = LocalRunner(store=store, work_root=work_root / "eval", machine_class=machine_class)
+        runner = LocalRunner(
+            store=store,
+            work_root=work_root / "eval",
+            machine_class=machine_class,
+            required_symbols=task.required_symbols,
+        )
         memo = MemoStore(
             graph,
             run_id=run_id,

@@ -1,9 +1,10 @@
-"""Entry point that runs INSIDE the sandboxed subprocess.
+"""Trusted evaluator driver with a separately sandboxed candidate worker.
 
 Invoked as: python3 -m frontier.sandbox.driver <response_fd>
 
-Reads a JSON request from **stdin**, applies rlimits, imports the candidate
-module, imports the evaluator module, calls its evaluate(), and writes a JSON
+Reads a JSON request from **stdin**, applies rlimits, imports the trusted
+evaluator, starts a separately sandboxed candidate worker, and calls the
+evaluator with an RPC proxy for the candidate symbols. It writes a JSON
 response to an **inherited file descriptor**. Almost everything is wrapped so
 failures become a response payload rather than an uncaught exception — the
 runner (frontier.eval.local) has much less information to work with if it has
@@ -18,15 +19,9 @@ read. Descriptors are capabilities rather than paths, so:
 
   - the candidate can no longer read its own stage, shard_id, or seed, which
     it could previously just read back out of request.json in its cwd; and
+  - the candidate worker never inherits the driver's response channel; and
   - the response channel is closed immediately after the driver writes to it,
-    so nothing running later (an atexit handler, say) can append to it.
-
-A candidate can still *guess* the descriptor number and write to it. That
-cannot forge a success: the driver's own write happens after evaluate()
-returns and is the last thing on the channel, the runner reads the final
-frame, and a forced kill causes the runner to discard the channel contents
-entirely. The worst a candidate achieves is corrupting its own result into a
-failure, which it could do far more easily by crashing.
+    so nothing running later can append to it.
 
 Response `kind` values and what they mean to the runner:
 
@@ -55,21 +50,36 @@ result-synthesis rule).
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import importlib.util
 import json
 import os
+import struct
+import subprocess
 import sys
+import time
 import traceback
 import types
 
 from frontier.sandbox.rlimits import apply_rlimits
+
+# As early as possible: everything after this point (module loads, and the
+# candidate's own imports) is charged against the stage's wall-clock limit but
+# is invisible to the candidate's own clock. See _run().
+_STARTED_AT = time.monotonic()
+
+# Kept in sync with frontier.eval.local._TIME_BUDGET_ENV. Not imported from
+# there: this module runs inside the sandbox, where importing the runner would
+# pull the whole engine in behind it.
+_TIME_BUDGET_ENV = "FRONTIER_TIME_BUDGET_S"
 
 # Tracebacks are the only unbounded field in a response, and the response now
 # travels through a pipe with a finite buffer. The runner truncates to 2000
 # characters anyway, so this bound discards nothing anyone reads while
 # keeping the whole payload far below any plausible pipe capacity.
 _TRACEBACK_LIMIT = 4000
+_MAX_FRAME = 64 * 1024 * 1024
 
 # QOS_CLASS_USER_INITIATED from Apple's sys/qos.h, verified empirically
 # against this machine (pthread_set_qos_class_self_np + a readback via
@@ -111,8 +121,128 @@ def _load_module(path: str, name: str) -> types.ModuleType:
     return module
 
 
+def _read_exact(fd: int, size: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = size
+    while remaining:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            raise EOFError("candidate worker closed its response channel")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_frame(fd: int) -> dict:
+    size = struct.unpack("!I", _read_exact(fd, 4))[0]
+    if size > _MAX_FRAME:
+        raise ValueError(f"candidate worker frame too large: {size}")
+    value = json.loads(_read_exact(fd, size))
+    if not isinstance(value, dict):
+        raise ValueError("candidate worker response is not an object")
+    return value
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    offset = 0
+    while offset < len(data):
+        offset += os.write(fd, data[offset:])
+
+
+def _write_frame(fd: int, payload: dict) -> None:
+    data = json.dumps(payload, allow_nan=False).encode("utf-8")
+    _write_all(fd, struct.pack("!I", len(data)) + data)
+
+
+class CandidateImportError(Exception):
+    def __init__(self, error_type: str, remote_traceback: str) -> None:
+        super().__init__(remote_traceback)
+        self.error_type = error_type
+        self.remote_traceback = remote_traceback
+
+
+class CandidateProxy:
+    """Evaluator-facing module proxy backed by one sandboxed worker."""
+
+    def __init__(self, request: dict) -> None:
+        to_worker_read, self._to_worker = os.pipe()
+        self._from_worker, from_worker_write = os.pipe()
+        command = [
+            "/usr/bin/sandbox-exec",
+            "-f",
+            request["profile_path"],
+            request["python_path"],
+            "-B",
+            request["worker_path"],
+            str(to_worker_read),
+            str(from_worker_write),
+            request["candidate_path"],
+            json.dumps(request.get("required_symbols", [])),
+        ]
+        try:
+            self._process = subprocess.Popen(
+                command,
+                close_fds=True,
+                pass_fds=(to_worker_read, from_worker_write),
+                env={
+                    **os.environ,
+                    "PYTHONFAULTHANDLER": "1",
+                    "PYTHONNOUSERSITE": "1",
+                },
+            )
+        finally:
+            os.close(to_worker_read)
+            os.close(from_worker_write)
+        try:
+            ready = _read_frame(self._from_worker)
+        except BaseException as exc:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self._process.wait(timeout=0.2)
+            code = self._process.poll()
+            self.close()
+            raise RuntimeError(f"candidate worker handshake failed (exit={code}): {exc}") from exc
+        if ready.get("kind") == "import_error":
+            self.close()
+            raise CandidateImportError(str(ready.get("error_type")), str(ready.get("traceback", "")))
+        if ready.get("kind") != "ready":
+            self.close()
+            raise RuntimeError(f"invalid candidate worker handshake: {ready!r}")
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def call(*args, **kwargs):
+            try:
+                _write_frame(self._to_worker, {"name": name, "args": list(args), "kwargs": kwargs})
+                response = _read_frame(self._from_worker)
+            except (BrokenPipeError, EOFError) as exc:
+                raise RuntimeError("candidate worker exited without returning a value") from exc
+            if response.get("kind") == "return":
+                return response.get("value")
+            if response.get("kind") == "call_error":
+                raise RuntimeError(str(response.get("traceback", "candidate call failed")))
+            raise RuntimeError(f"invalid candidate worker response: {response!r}")
+
+        return call
+
+    def close(self) -> None:
+        for name in ("_to_worker", "_from_worker"):
+            fd = getattr(self, name, None)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                setattr(self, name, None)
+        process = getattr(self, "_process", None)
+        if process is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=0.5)
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def _run(request: dict) -> dict:
-    candidate_path = request["candidate_path"]
     evaluator_path = request["evaluator_path"]
     stage = request["stage"]
     shard_id = request["shard_id"]
@@ -136,21 +266,41 @@ def _run(request: dict) -> dict:
             "traceback": "",
         }
 
-    # Load the candidate. A failure here is the candidate's.
+    # Restate the time budget as what is actually *left*, now that both
+    # modules are loaded.
+    #
+    # The runner sets FRONTIER_TIME_BUDGET_S to the stage's wall-clock limit,
+    # but that clock starts at process spawn while a candidate's own
+    # time.monotonic() starts when its code runs. Everything between —
+    # sandbox-exec, interpreter startup, and the candidate's own imports — is
+    # charged to the limit and invisible to the candidate. Importing numpy and
+    # scipy alone measures 0.65s, and total startup 0.77s.
+    #
+    # Against the 30s scoring stage that is 2.6% and harmless. Against the 5s
+    # screening stages it is 15%, so a candidate spending the 90% of its
+    # budget the contract recommends overruns and scores nothing. Measured: 33
+    # of 108 candidates in one run read the variable, budgeted correctly
+    # against it, and were still killed at s0_import.
+    elapsed = time.monotonic() - _STARTED_AT
+    budget = os.environ.get(_TIME_BUDGET_ENV)
+    if budget is not None:
+        # Unparseable: leave whatever the runner set rather than guess.
+        with contextlib.suppress(ValueError):
+            os.environ[_TIME_BUDGET_ENV] = f"{max(0.0, float(budget) - elapsed):g}"
+
+    # Import the candidate only after the trusted evaluator is ready. The
+    # worker receives the *remaining* stage budget and never sees stage,
+    # shard, seed, evaluator path, or the driver's response descriptor.
     try:
-        candidate_module = _load_module(candidate_path, "frontier_candidate")
-    except SyntaxError:
+        candidate_module = CandidateProxy(request)
+    except CandidateImportError as exc:
         return {
             "kind": "candidate_import_error",
-            "error_type": "no_parse",
-            "traceback": _tb(),
+            "error_type": exc.error_type,
+            "traceback": exc.remote_traceback,
         }
     except BaseException:
-        return {
-            "kind": "candidate_import_error",
-            "error_type": "no_compile",
-            "traceback": _tb(),
-        }
+        return {"kind": "candidate_import_error", "error_type": "no_compile", "traceback": _tb()}
 
     # Call evaluate(). Any exception here — including one raised by
     # candidate code the evaluator calls into — is the candidate's fault:
@@ -158,12 +308,15 @@ def _run(request: dict) -> dict:
     # evaluator is not expected to be defensive against every way a
     # candidate can blow up.
     try:
-        outcome = evaluate_fn(candidate_module, stage, shard_id, seed)
-    except BaseException:
-        return {
-            "kind": "candidate_crash",
-            "traceback": _tb(),
-        }
+        try:
+            outcome = evaluate_fn(candidate_module, stage, shard_id, seed)
+        except BaseException:
+            return {
+                "kind": "candidate_crash",
+                "traceback": _tb(),
+            }
+    finally:
+        candidate_module.close()
 
     # Deferred import: only needed for the isinstance check below, and
     # importing it before this point would count against the evaluator's

@@ -330,7 +330,7 @@ async def test_os_exit_cannot_fake_success(tmp_path, runner):
     assert result.status is EvalStatus.FAILED
     assert result.exit_code == 0  # confirms it really did exit "cleanly"
     assert result.failure_kind is FailureKind.CRASH
-    assert "without producing a result" in result.failure_signature
+    assert "worker exited without returning a value" in result.failure_signature
 
 
 async def test_sys_exit_cannot_fake_success(tmp_path, runner):
@@ -421,14 +421,15 @@ async def test_forged_response_frame_does_not_survive_a_forced_kill(tmp_path, ru
     )
 
     assert result.status is EvalStatus.FAILED
-    assert result.failure_kind is FailureKind.TIMEOUT
+    # The worker owns only its candidate-value channel. Spraying descriptors
+    # may corrupt that channel and self-crash before the hang; it can never
+    # reach the trusted evaluator outcome channel.
+    assert result.failure_kind in {FailureKind.CRASH, FailureKind.TIMEOUT}
     assert not result.has_metric("score")
 
 
-async def test_forged_frame_written_before_the_driver_loses_to_the_real_one(tmp_path, runner):
-    """Ordinary execution: the candidate forges a frame, but the driver writes
-    its own afterwards and closes the descriptor. Last frame wins, so the real
-    outcome is what gets recorded."""
+async def test_forged_frame_cannot_reach_the_evaluator_outcome_channel(tmp_path, runner):
+    """Descriptor spraying can only corrupt the candidate's private RPC."""
     candidate = _write(
         tmp_path / "candidate.py",
         _SPRAY_FORGERY + "def solve(n):\n    _spray()\n    return -1\n",
@@ -448,8 +449,7 @@ async def test_forged_frame_written_before_the_driver_loses_to_the_real_one(tmp_
     )
 
     assert result.status is EvalStatus.FAILED
-    assert result.failure_kind is FailureKind.WRONG_ANSWER
-    assert result.failure_signature == "sentinel: real evaluator ran"
+    assert result.failure_kind in {FailureKind.CRASH, FailureKind.WRONG_ANSWER}
     assert not result.has_metric("score")
 
 
@@ -459,10 +459,8 @@ async def test_candidate_cannot_read_its_stage_shard_or_seed_off_disk(tmp_path, 
     values a held-out verification stage depends on not leaking. It now
     arrives over stdin, which the driver has already consumed.
 
-    This does not make held-out shards adversarially safe on its own: the
-    evaluator shares the process, so a determined candidate can still reach it
-    through sys.modules. It closes the trivial path, and the remaining one is
-    recorded as a known gap in the plan.
+    The evaluator now runs in the parent process, so it is absent from both the
+    worker's filesystem view and sys.modules.
     """
     candidate = _write(
         tmp_path / "candidate.py",
