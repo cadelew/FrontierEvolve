@@ -14,6 +14,7 @@ against the wiring in this file; it gets no dedicated tests of its own here.
 
 import decimal
 import itertools
+import math
 import pathlib
 import uuid
 
@@ -117,7 +118,7 @@ async def test_a_bandit_run_records_mode_tier_propensity_and_reward(graph, tmp_p
         assert row["propensity"] is not None, "a bandit-driven action was recorded with no propensity"
         assert 0.0 < row["propensity"] <= 1.0
         assert row["reward"] is not None, "a completed bandit-driven action must resolve to a reward"
-        assert row["reward"] >= 0.0
+        assert math.isfinite(row["reward"]), "a completed bandit-driven action must record a finite signed reward"
 
 
 async def test_a_gate_rejected_action_is_rewarded_zero_immediately(graph, tmp_path):
