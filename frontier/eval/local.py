@@ -29,6 +29,7 @@ import shutil
 import signal
 import statistics
 import sys
+import sysconfig
 import tempfile
 import time
 import uuid
@@ -44,6 +45,11 @@ from frontier.types import STDOUT_HEAD_BYTES, EvalResult, EvalStatus, FailureKin
 # run single-threaded. Without this, N concurrent evaluator subprocesses
 # each spin up their own BLAS thread pool -> N^2 thread oversubscription on
 # a 4-P-core machine. See the plan's throughput design.
+# The candidate's wall-clock allowance for the stage it is running, in
+# seconds. Read from inside the sandbox so a program can scale its own work
+# instead of guessing from the instance size. Named in the task contract.
+_TIME_BUDGET_ENV = "FRONTIER_TIME_BUDGET_S"
+
 _THREAD_PIN_ENV = {
     "OMP_NUM_THREADS": "1",
     "MKL_NUM_THREADS": "1",
@@ -91,12 +97,51 @@ class LocalRunner:
         machine_class: str = "local-dev",
         work_root: pathlib.Path | str | None = None,
         keep_scratch: bool = False,
+        required_symbols: tuple[str, ...] = (),
     ) -> None:
         self.store = store
         self.machine_class = machine_class
-        self.work_root = pathlib.Path(work_root) if work_root else pathlib.Path(tempfile.gettempdir()) / "frontier-eval"
-        self.work_root.mkdir(parents=True, exist_ok=True)
+        root = pathlib.Path(work_root) if work_root else pathlib.Path(tempfile.gettempdir()) / "frontier-eval"
+        root.mkdir(parents=True, exist_ok=True)
+        # Absolute, always. The child is launched with `cwd=scratch`, and the
+        # Seatbelt profile is passed to sandbox-exec by path -- so a relative
+        # work root resolves against the scratch dir instead of the caller's
+        # cwd, and sandbox-exec looks for the profile nested inside itself.
+        # It fails before Python starts, with exit 65 and no traceback.
+        #
+        # This was not hypothetical: the default moved from tempfile.mkdtemp()
+        # (absolute) to `.frontier` (relative) to stop losing program sources
+        # on reboot, and that one difference made every evaluation in the next
+        # run fail identically. Resolving here rather than at the callers
+        # covers all of them at once.
+        self.work_root = root.resolve()
         self.keep_scratch = keep_scratch
+        self.required_symbols = required_symbols
+
+    @staticmethod
+    def _candidate_read_paths(candidate_path: pathlib.Path, worker_path: pathlib.Path) -> tuple[pathlib.Path, ...]:
+        """Interpreter/package roots plus the two files candidate execution needs."""
+        paths = {
+            pathlib.Path(sys.executable),
+            pathlib.Path(sys.prefix) / "pyvenv.cfg",
+            candidate_path.resolve(),
+            worker_path.resolve(),
+            pathlib.Path("/System"),
+            pathlib.Path("/usr"),
+            pathlib.Path("/Library"),
+            pathlib.Path("/private/var"),
+            pathlib.Path("/private/etc"),
+            pathlib.Path("/opt/miniconda3"),
+            pathlib.Path(sys.prefix),
+            pathlib.Path("/dev/null"),
+            pathlib.Path("/dev/random"),
+            pathlib.Path("/dev/urandom"),
+        }
+        for value in sysconfig.get_paths().values():
+            path = pathlib.Path(value)
+            if path.exists() and ("site-packages" in path.parts or not str(path).startswith(str(pathlib.Path.cwd()))):
+                paths.add(path)
+        return tuple(path for path in paths if path.exists())
 
     async def evaluate(
         self,
@@ -211,14 +256,30 @@ class LocalRunner:
                     "seed": seed,
                     "cpu_seconds": stage.effective_cpu_seconds,
                     "elevate_qos": elevate_qos,
+                    "required_symbols": list(self.required_symbols),
                 }
             ).encode("utf-8")
 
-            profile = write_profile(scratch, dest=scratch / "profile.sb")
+            worker_source = pathlib.Path(__file__).parent.parent / "sandbox" / "candidate_worker.py"
+            worker_path = scratch / "candidate_worker.py"
+            sandbox_candidate = scratch / "candidate.py"
+            shutil.copyfile(worker_source, worker_path)
+            shutil.copyfile(candidate_path, sandbox_candidate)
+            profile = write_profile(
+                scratch,
+                dest=scratch / "profile.sb",
+                read_paths=self._candidate_read_paths(sandbox_candidate, worker_path),
+                deny_read_paths=(pathlib.Path.home(), pathlib.Path(evaluator_path)),
+            )
+            request_payload = json.loads(request)
+            request_payload["candidate_path"] = str(sandbox_candidate)
+            request_payload["profile_path"] = str(profile.path)
+            request_payload["worker_path"] = str(worker_path.resolve())
+            request_payload["python_path"] = str(pathlib.Path(sys.executable).resolve())
+            request = json.dumps(request_payload).encode("utf-8")
             read_fd, write_fd = os.pipe()
             os.set_inheritable(write_fd, True)
             cmd = [
-                *profile.command_prefix(),
                 sys.executable,
                 "-B",  # don't attempt .pyc cache writes — scratch-only fs anyway
                 "-m",
@@ -229,6 +290,21 @@ class LocalRunner:
                 **_THREAD_PIN_ENV,
                 "PATH": "/usr/bin:/bin",
                 "PYTHONDONTWRITEBYTECODE": "1",
+                # How long this stage will let the candidate run. Without it a
+                # candidate has to infer its budget from the instance size,
+                # which is a guess that breaks outright on held-out shards
+                # whose sizes are opaque by design.
+                #
+                # Measured cost of not passing it: of 41 candidates killed at
+                # s0_import (5s limit) across two runs, 41 budgeted against a
+                # wall clock -- every single one. The screening stages call
+                # pack() for real, so a program told by the contract to "keep
+                # improving until the time is nearly gone" runs 25s at stage 0
+                # and dies before it is ever scored. A hand-written program
+                # scoring 2.635983 at s2_full fails s0_import for this reason.
+                # The cascade was selecting for programs that ignore the
+                # contract.
+                _TIME_BUDGET_ENV: f"{stage.timeout_s:g}",
             }
 
             start = time.monotonic()

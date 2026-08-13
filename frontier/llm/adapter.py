@@ -65,6 +65,23 @@ class RateLimited(AdapterError):
     pass
 
 
+class TruncatedResponse(AdapterError):
+    """The reply hit `max_tokens` and stopped mid-sentence.
+
+    Its own type because it is neither a provider fault nor a usable reply,
+    and because it was silently expensive: a truncated SEARCH/REPLACE block
+    has no closing marker, so the patcher rejects it as malformed and the
+    call is written off. On a real grok-4.5 run that was 36 of 115 samples
+    -- and the truncated ones were the *long* ones, so roughly half the
+    run's spend bought nothing.
+
+    Not retryable on the same settings: the identical request will truncate
+    identically. Raising it surfaces the cause (max_tokens too low for a
+    model that rewrites whole files) instead of leaving it to look like a
+    model that cannot follow the patch format.
+    """
+
+
 class Adapter(Protocol):
     async def propose(self, *, parts: PromptParts, mode: Mode, tier: Tier) -> Proposal: ...
 
@@ -136,6 +153,17 @@ class AnthropicAdapter:
         self.max_tokens = max_tokens
         self.effort = effort
 
+    def model_for(self, tier: Tier) -> str:
+        return TIER_MODELS[tier]
+
+    def maximum_request_cost(self, parts: PromptParts, tier: Tier) -> decimal.Decimal:
+        # One character per token is deliberately conservative for input;
+        # output is bounded mechanically by max_tokens.
+        return cost_of(
+            self.model_for(tier),
+            Usage(input_tokens=len(parts.stable_text) + len(parts.volatile_text), output_tokens=self.max_tokens),
+        )
+
     async def propose(self, *, parts: PromptParts, mode: Mode, tier: Tier) -> Proposal:
         body = shape_request(tier=tier, parts=parts, max_tokens=self.max_tokens, effort=self.effort)
         started = time.monotonic()
@@ -154,6 +182,8 @@ class AnthropicAdapter:
         # whose content list is empty, so indexing it first would crash.
         if stop_reason == "refusal":
             raise RefusalError(f"{response.model} declined this request")
+        if stop_reason == "max_tokens":
+            raise TruncatedResponse(f"reply hit max_tokens={self.max_tokens} and stopped mid-reply; raise --max-tokens")
 
         text = "".join(block.text for block in response.content if getattr(block, "type", None) == "text")
         usage = Usage.from_api(response.usage)

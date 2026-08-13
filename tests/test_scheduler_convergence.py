@@ -58,7 +58,7 @@ async def _converge(graph, tmp_path, *, best_mode: Mode, cache_namespace: str):
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace=cache_namespace,
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         scheduler=scheduler,
         install_signal_handlers=False,
         skip_preflight=True,

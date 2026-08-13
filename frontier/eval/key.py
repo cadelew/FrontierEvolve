@@ -41,10 +41,30 @@ import sys
 
 from frontier.spec import StageSpec, TaskSpec
 
-HARNESS_VERSION = "1"
+HARNESS_VERSION = "4"
 """Bump whenever LocalRunner's result synthesis changes -- the mapping from
 (response, timed_out, oom, returncode) to a FailureKind is versioned logic,
-and cached rows written under the old mapping are stale, not merely old."""
+and cached rows written under the old mapping are stale, not merely old.
+
+Bumped to 2 when the sandbox began exporting FRONTIER_TIME_BUDGET_S. That
+changes what the *same program* does: a candidate that reads it scales its
+work to the stage and now passes screening where it previously ran for 25s
+against a 5s limit and was killed. Every timeout cached under version 1 was
+recorded in an environment where the variable did not exist, so reusing them
+would re-apply the old verdict to a program the fix was meant to rescue.
+
+Bumped to 3 when the driver began reporting the budget *remaining* after
+module loads rather than the stage's nominal limit. Same argument one level
+down: under version 2 a candidate was told 5s but only had 4.24s once its
+scipy import was paid for, so it budgeted 90% of the wrong number and
+overran. 33 of 108 candidates in one run read the variable, scaled correctly
+against it, and were killed anyway. Their cached timeouts describe arithmetic
+that no longer happens.
+
+Bumped to 4 when candidate import/execution moved into a separate Seatbelt
+worker behind framed IPC. Candidate code can no longer inspect evaluator or
+holdout modules, and stage-zero screening is import/symbol validation only;
+version-3 results were produced across a different trust boundary."""
 
 _WILDCARD = "*"
 

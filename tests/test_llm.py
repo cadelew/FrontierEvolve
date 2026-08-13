@@ -199,6 +199,39 @@ def test_the_stable_prefix_is_byte_identical_across_builders():
     assert a == b
 
 
+def test_the_model_is_told_how_much_of_its_time_budget_it_used():
+    """The 100-candidate DeepSeek run's winner scored 2.617322 in 1.254s of a
+    30s limit -- 4% -- and was told only its score. Its own source declared
+    `t0 = time.monotonic()` with the comment "not strictly needed" and never
+    read it back. A contract can say "spend the budget" all it likes; without
+    this line the model cannot check whether it did."""
+    rendered = PromptBuilder._render_feedback(
+        EvalFeedback(stage="s2_full", score=2.617322, duration_s=1.254, timeout_s=30.0)
+    )
+    assert "1.25s" in rendered
+    assert "30s" in rendered
+    assert "4%" in rendered
+
+
+def test_timing_is_reported_as_measurement_not_instruction():
+    """Whether a task rewards using more of its budget is the contract's
+    business. This line states only what the program did, so it stays correct
+    on a task where finishing early is the point."""
+    rendered = PromptBuilder._render_feedback(EvalFeedback(stage="s2_full", score=1.0, duration_s=29.0, timeout_s=30.0))
+    assert "97% of the time available" in rendered
+    for nudge in ("should", "must", "try", "consider", "leaving"):
+        assert nudge not in rendered.lower()
+
+
+def test_feedback_without_timing_omits_the_line_entirely():
+    """Cached or partial outcomes may carry no duration. A zero timeout must
+    not divide."""
+    assert "time available" not in PromptBuilder._render_feedback(EvalFeedback(stage="s1", score=0.5))
+    assert "time available" not in PromptBuilder._render_feedback(
+        EvalFeedback(stage="s1", score=0.5, duration_s=1.0, timeout_s=0.0)
+    )
+
+
 def test_the_stable_prefix_does_not_move_when_the_volatile_part_does():
     builder = PromptBuilder(task_name="t", contract=CONTRACT)
     first = builder.build(parents=(Parent(source="x = 1"),), mode=Mode.REFINE)

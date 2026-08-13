@@ -468,11 +468,11 @@ async def test_a_real_failure_short_circuits_the_real_cascade(graph, tmp_path):
     result = await cascade.evaluate(source_bytes=BAD_SOURCE, norm_hash=_hashes(BAD_SOURCE), seed=0)
 
     assert not result.ok
-    # Every circle sits at the same point, so even the two-circle stage-0
-    # instance catches it: one spawn, and the n=26 stage is never reached.
-    assert result.reached == "s0_import"
+    # Stage zero is import-only. Smoke makes the first call and catches the
+    # overlap before the n=26 stage is reached.
+    assert result.reached == "s1_smoke"
     assert result.terminal_failure.failure_kind is FailureKind.CONSTRAINT_VIOLATION
-    assert result.subprocess_count == 1
+    assert result.subprocess_count == 2
 
 
 # -- materializer ----------------------------------------------------------

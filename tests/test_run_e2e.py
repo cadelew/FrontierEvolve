@@ -36,7 +36,7 @@ def _config(**kw) -> RunConfig:
     return RunConfig(**base)
 
 
-async def _run(graph, tmp_path, *, adapter=None, config=None, namespace="", stages=_FAST_STAGES):
+async def _run(graph, tmp_path, *, adapter=None, config=None, namespace="", stages=_FAST_STAGES, no_memo=False):
     return await execute_run(
         task=SPEC,
         graph=graph,
@@ -50,6 +50,7 @@ async def _run(graph, tmp_path, *, adapter=None, config=None, namespace="", stag
         stages=stages,
         install_signal_handlers=False,
         skip_preflight=True,
+        no_memo=no_memo,
     )
 
 
@@ -63,11 +64,23 @@ async def test_a_run_produces_scored_candidates(graph, tmp_path):
     assert report.subprocess_count > 0
 
 
+async def test_a_real_run_populates_verified_score_and_graph_overhead(graph, tmp_path):
+    """Two of M5's remaining reported metrics, against a real run rather
+    than hand-built rows: best_verified_score needs a verification stage
+    actually in scope (unlike _run()'s default _FAST_STAGES, which stops
+    before s3_holdout), and graph_overhead_fraction needs GraphStore.tx()
+    to have actually run inside a real execute_run call."""
+    report = await _run(graph, tmp_path, stages=None, config=_config(max_candidates=6))
+    assert report.best_verified_score is not None
+    assert report.graph_overhead_fraction is not None
+    assert 0.0 < report.graph_overhead_fraction <= 1.0
+
+
 async def test_every_rejection_is_typed_and_none_are_unhandled(graph, tmp_path):
     """The M1 criterion. `generate_failures` counts tasks that raised out of
     the loop; a gate rejection is a handled outcome and is counted separately."""
     report = await _run(graph, tmp_path)
-    assert report.generate_failures == 0
+    assert report.generate_failures == 0, report.controller_errors
     for reason in report.gate_rejections:
         assert isinstance(reason, str) and reason
 
@@ -92,6 +105,97 @@ async def test_a_cache_namespace_forces_a_cold_run(graph, tmp_path):
     assert isolated.cache_hits == 0
 
 
+async def test_no_memo_prevents_cross_run_reuse_even_in_a_shared_namespace(graph, tmp_path):
+    """M5's ablation config A: a loop-shaped baseline must see no benefit
+    from memoization at all, even across seeds sharing one cache_namespace
+    (the design this milestone uses so config B's memo has anything to hit).
+    Same setup as `test_the_memo_pays_off_across_runs`, --no-memo added --
+    contrasts directly with that test's second-run cache_hits > 0."""
+    await _run(graph, tmp_path / "a", no_memo=True)
+    second = await _run(graph, tmp_path / "b", no_memo=True)
+    assert second.cache_hits == 0, "a no-memo run must never read back what an earlier one wrote"
+
+
+async def test_target_metric_already_met_by_the_seed_stops_before_any_spend(graph, tmp_path):
+    """M5's headline metric: dollars spent before first crossing a fixed
+    score bar. The seed's own grid packing at n=10 is r = min(1/8, 1/6) =
+    0.125 per circle, total_radius = 1.25 -- a target comfortably below
+    that must be recognised as already met, before generate() ever runs,
+    since on_evaluated (the ordinary path) is never called for the seed.
+    """
+    report = await _run(
+        graph,
+        tmp_path,
+        config=_config(target_metric=("total_radius", 1.0)),
+    )
+    assert report.summary.stop_reason is StopReason.TARGET_REACHED
+    assert report.spent_at_target == decimal.Decimal(0)
+    assert report.candidates_at_target == 1
+    assert report.summary.spent_usd == decimal.Decimal(0), "no generation should have run at all"
+
+
+async def test_target_metric_stays_unset_when_never_reached(graph, tmp_path):
+    report = await _run(
+        graph,
+        tmp_path,
+        config=_config(target_metric=("total_radius", 100.0)),
+    )
+    assert report.summary.stop_reason is not StopReason.TARGET_REACHED
+    assert report.spent_at_target is None
+    assert report.candidates_at_target is None
+
+
+async def test_target_metric_honours_minimize_direction(graph, tmp_path):
+    """circle_packing's own metric is MAXIMIZE-only, so this overrides the
+    task's metric direction to exercise the other branch directly against a
+    real RunHarness -- _check_target must treat "at or below the bar" as
+    reached for a MINIMIZE metric, the opposite sense from MAXIMIZE."""
+    import dataclasses
+    import uuid
+
+    from frontier.eval.key import HARNESS_VERSION
+    from frontier.graph import queries as q
+    from frontier.normalize import NORMALIZER_VERSION
+    from frontier.run import RunHarness
+    from frontier.spec import MetricSpec
+    from frontier.types import MetricDirection
+
+    minimizing_task = dataclasses.replace(SPEC, metrics=(MetricSpec("total_radius", MetricDirection.MINIMIZE),))
+    async with graph.tx() as cx:
+        run_id = await q.insert_run(
+            cx,
+            task_name=minimizing_task.name,
+            config={},
+            runtime_image="local:test",
+            machine_class="fake",
+            harness_version=HARNESS_VERSION,
+            normalizer_version=NORMALIZER_VERSION,
+            cache_namespace="",
+            seed=0,
+            budget_usd=decimal.Decimal("1"),
+        )
+    harness = RunHarness(
+        task=minimizing_task,
+        graph=graph,
+        adapter=MutatingAdapter(seed=0),
+        run_id=run_id,
+        seed_source=seed_program(minimizing_task),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=_CHEAP,
+        stages=("s0_import",),
+        target_metric=("total_radius", 2.0),
+    )
+    harness.gate.seen.add(f"sha256:{uuid.uuid4().hex}", f"ast1:{uuid.uuid4().hex}")  # so candidates_at_target != 0
+
+    harness._check_target("total_radius", 3.0)  # above the bar -- not reached for MINIMIZE
+    assert harness.spent_at_target is None
+
+    harness._check_target("total_radius", 1.5)  # at or below the bar -- reached
+    assert harness.spent_at_target is not None
+    assert harness.candidates_at_target == 1
+
+
 async def test_the_budget_is_a_hard_stop(graph, tmp_path):
     report = await _run(
         graph,
@@ -99,7 +203,7 @@ async def test_the_budget_is_a_hard_stop(graph, tmp_path):
         config=_config(max_candidates=100_000, budget_usd=decimal.Decimal("0.002")),
     )
     assert report.summary.stop_reason is StopReason.BUDGET_EXHAUSTED
-    assert report.summary.spent_usd >= decimal.Decimal("0.002")
+    assert report.summary.spent_usd <= decimal.Decimal("0.002")
     assert report.summary.candidates_evaluated < 1000
 
 
@@ -280,7 +384,7 @@ async def test_m2_criteria_are_reported_with_their_numbers(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas2"),
         allowed_tiers=_CHEAP,
         cache_namespace="assert-m2",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,

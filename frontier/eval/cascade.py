@@ -146,13 +146,21 @@ class MemoStore:
         task: TaskSpec,
         machine_class: str,
         cache_namespace: str = "",
+        readable: bool | None = None,
     ) -> None:
         self.graph = graph
         self.run_id = run_id
         self.task = task
         self.machine_class = machine_class
         self.cache_namespace = cache_namespace
-        self.readable = keymod.memo_readable(task)
+        # None (the default) preserves the original rule: readable iff the
+        # task is deterministic. Passing False overrides it regardless of
+        # the task -- this is what M5's ablation config A ("no memo") needs,
+        # since memo_readable is otherwise a task property, not something a
+        # single run can opt out of. Writes are untouched either way: they
+        # are the audit trail and the variance samples, and a run that can't
+        # read them back gets no benefit from them existing.
+        self.readable = keymod.memo_readable(task) if readable is None else readable
 
     def inputs_for(self, *, stage: StageSpec, norm_hash: str, shard_id: str, seed: int) -> keymod.CacheKeyInputs:
         return keymod.inputs_for(

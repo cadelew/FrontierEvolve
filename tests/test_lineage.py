@@ -215,7 +215,7 @@ async def test_a_real_run_records_lineage_and_inspiration(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="lineage",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         install_signal_handlers=False,
         skip_preflight=True,
     )
@@ -269,7 +269,7 @@ async def test_stored_candidates_rebuild_to_programs_that_still_parse(graph, tmp
         store=store,
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="lineage2",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         install_signal_handlers=False,
         skip_preflight=True,
     )
@@ -397,7 +397,7 @@ async def test_a_run_with_top_k_records_the_recipe_and_shows_multiple_programs(g
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="topk",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,
@@ -463,7 +463,7 @@ async def test_a_real_run_can_be_attributed_back_to_its_recipe(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="attribution",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,
@@ -481,7 +481,7 @@ async def test_a_real_run_can_be_attributed_back_to_its_recipe(graph, tmp_path):
             run_id=report.run_id,
             task_name=SPEC.name,
             metric=SPEC.metrics[0].name,
-            stage="s0_import",
+            stage="s1_smoke",
             direction=SPEC.metric_direction(SPEC.metrics[0].name),
         )
 
@@ -540,7 +540,7 @@ async def test_an_empty_archive_falls_back_to_the_seed_with_no_parent(graph, tmp
         work_root=pathlib.Path(tmp_path),
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=_NeverSelects(),
     )
     assert isinstance(harness.archive, Archive)  # sanity: the archive exists even though it will stay empty
@@ -558,6 +558,77 @@ async def test_an_empty_archive_falls_back_to_the_seed_with_no_parent(graph, tmp
     assert jobs, "the run must still make progress with an empty archive"
     assert action["parent_candidate_id"] is None
     assert action["context_recipe"] == "seed_fallback"
+
+
+async def test_feedback_carries_the_scoring_stages_measured_runtime(graph, tmp_path):
+    """Timing has been measured on every evaluation since M0 and never
+    reached the model. It has to come from the *scoring* stage specifically:
+    `wall_s` sums the whole cascade, and the screening stages run a smaller
+    instance under a different limit, so their time says nothing about
+    whether the scored run used its budget."""
+    import pathlib
+
+    from frontier.control.loop import EvalJob
+    from frontier.llm.fake import MutatingAdapter
+    from frontier.llm.routing import Tier
+    from frontier.normalize import program_hashes
+    from frontier.run import RunHarness, seed_program
+
+    async with graph.tx() as cx:
+        run_id = await q.insert_run(
+            cx,
+            task_name=SPEC.name,
+            config={},
+            runtime_image="local:test",
+            machine_class="fake",
+            harness_version=HARNESS_VERSION,
+            normalizer_version=NORMALIZER_VERSION,
+            cache_namespace="",
+            seed=0,
+            budget_usd=decimal.Decimal("1"),
+        )
+
+    scoring_stage = SPEC.scoring_stage
+    harness = RunHarness(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=0),
+        run_id=run_id,
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import", "s1_smoke", scoring_stage),
+    )
+    await harness.seed()
+
+    # A *valid* packing, so the cascade actually reaches the scoring stage --
+    # BASE overlaps by construction and dies at s0_import. Derived from the
+    # real seed so it stays valid, with the radius nudged so it hashes
+    # differently from the seed the harness already evaluated.
+    source = seed_program(SPEC).replace("r = min(", "r = 0.999 * min(")
+    exact, norm = program_hashes(source.encode())
+    async with graph.tx() as cx:
+        candidate_id = await q.insert_candidate(
+            cx,
+            run_id=harness.run_id,
+            generation=1,
+            exact_hash=exact,
+            norm_hash=norm,
+            status="seed",
+            source_hash=harness.store.put_text(source),
+        )
+    job = EvalJob(candidate_id=candidate_id, source_bytes=source.encode(), norm_hash=norm, seed=0)
+    result = await harness.evaluate(job)
+    harness.on_evaluated(job, result)
+
+    fb = harness.feedback_by_candidate[candidate_id]
+    assert fb is not None and fb.score is not None
+    assert fb.timeout_s == SPEC.stage(scoring_stage).timeout_s
+    assert fb.duration_s is not None and fb.duration_s > 0
+    # The grid seed returns immediately; the point of the mechanism is that
+    # this is visibly a small fraction of what it was allowed.
+    assert fb.duration_s < fb.timeout_s
 
 
 async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_best(graph, tmp_path):
@@ -597,7 +668,7 @@ async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_bes
         work_root=pathlib.Path(tmp_path),
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
     )
     await harness.seed()
     assert harness.best_score is not None
@@ -623,8 +694,7 @@ async def test_on_evaluated_reports_the_candidates_own_score_not_the_running_bes
     )
 
     assert harness.best_score == running_best, "a worse candidate must not become the running best"
-    assert harness.last_feedback is not None
-    assert harness.last_feedback.score != running_best, (
+    assert harness.feedback_by_candidate[candidate_id].score != running_best, (
         "feedback must report this candidate's own score, not the archive's running best"
     )
 
@@ -661,7 +731,7 @@ async def test_a_real_run_writes_combines_edges_for_recombine_candidates(graph, 
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="recombine",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,
@@ -718,7 +788,7 @@ async def test_combines_is_not_written_for_other_modes(graph, tmp_path):
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
         allowed_tiers=frozenset({Tier.CHEAP}),
         cache_namespace="no-combine-leak",
-        stages=("s0_import",),
+        stages=("s0_import", "s1_smoke"),
         recipe=TopK(k=3),
         install_signal_handlers=False,
         skip_preflight=True,

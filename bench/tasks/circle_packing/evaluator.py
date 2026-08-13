@@ -76,6 +76,13 @@ def shard_size(shard_id: str) -> int:
 
 
 def evaluate(candidate, stage, shard_id, seed):
+    # The driver has already imported the candidate and checked the task's
+    # required symbols. Stage zero is intentionally import-only; calling the
+    # expensive function here selected against programs that correctly used
+    # their full scoring-stage budget.
+    if stage == "s0_import":
+        return EvalOutcome.success(imported=1.0)
+
     n = shard_size(shard_id)
 
     circles = candidate.pack(n)  # may raise; the driver classifies that as CRASH

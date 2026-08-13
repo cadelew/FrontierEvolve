@@ -32,11 +32,7 @@ _HERE = pathlib.Path(__file__).parent
 
 SPEC = TaskSpec(
     name="circle_packing",
-    description=(
-        "Pack n non-overlapping circles into the unit square, maximizing "
-        "the sum of radii. AlphaEvolve's paper used this objective (n=26) "
-        "as one of its published results."
-    ),
+    description="Pack n non-overlapping circles into the unit square and maximize the sum of radii.",
     evaluator_path=_HERE / "evaluator.py",
     metrics=(MetricSpec("total_radius", MetricDirection.MAXIMIZE),),
     descriptors=(
@@ -58,10 +54,8 @@ SPEC = TaskSpec(
         # Stage 1: a real but tiny instance. Catches most wrong answers for
         # roughly the cost of a process spawn.
         StageSpec(name="s1_smoke", timeout_s=5.0, shard_ids=("n10",)),
-        # Stage 2: the published instance. The timeout is generous because
-        # this is where a real candidate (annealing, gradient descent) is
-        # supposed to spend time -- the stage has to permit an expensive
-        # candidate for the cascade to be worth anything.
+        # Stage 2: the full scored instance. The timeout permits candidates
+        # that spend substantial computation on an independently planned method.
         StageSpec(name="s2_full", timeout_s=30.0, shard_ids=("n26",)),
         # Stage 3: held-out. Frontier candidates only. Shard names are opaque
         # on purpose -- see holdout.py.
@@ -73,6 +67,8 @@ SPEC = TaskSpec(
         ),
     ),
     deterministic=True,
-    evaluator_version="3",  # bumped: the evaluator now also emits radius_cv/wall_contact
+    promotion_repeats=3,
+    max_promotion_score_spread=1e-6,
+    evaluator_version="4",  # stage zero is import-only; old stage-zero cache rows called pack()
     required_symbols=("pack",),
 )

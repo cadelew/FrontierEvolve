@@ -14,6 +14,7 @@ against the wiring in this file; it gets no dedicated tests of its own here.
 
 import decimal
 import itertools
+import math
 import pathlib
 import uuid
 
@@ -21,7 +22,7 @@ import pytest
 
 from bench.tasks.circle_packing.task import SPEC
 from frontier.archive import Elite
-from frontier.control.loop import RunConfig
+from frontier.control.loop import RunConfig, StopReason
 from frontier.control.sched import Arm, DiscountedUCB, build_scheduler
 from frontier.eval.key import HARNESS_VERSION
 from frontier.graph import queries as q
@@ -117,7 +118,7 @@ async def test_a_bandit_run_records_mode_tier_propensity_and_reward(graph, tmp_p
         assert row["propensity"] is not None, "a bandit-driven action was recorded with no propensity"
         assert 0.0 < row["propensity"] <= 1.0
         assert row["reward"] is not None, "a completed bandit-driven action must resolve to a reward"
-        assert row["reward"] >= 0.0
+        assert math.isfinite(row["reward"]), "a completed bandit-driven action must record a finite signed reward"
 
 
 async def test_a_gate_rejected_action_is_rewarded_zero_immediately(graph, tmp_path):
@@ -315,7 +316,15 @@ async def test_reward_is_attributed_to_the_arm_actually_used_not_just_requested(
 # -- the anti-collapse floors (PR5) -------------------------------------------
 
 
-async def _harness(graph, tmp_path, *, scheduler, stages=("s0_import",)) -> RunHarness:
+async def _harness(
+    graph,
+    tmp_path,
+    *,
+    scheduler,
+    stages=("s0_import",),
+    allowed_tiers=frozenset({Tier.CHEAP}),
+    plateau_patience=None,
+) -> RunHarness:
     async with graph.tx() as cx:
         run_id = await q.insert_run(
             cx,
@@ -337,9 +346,10 @@ async def _harness(graph, tmp_path, *, scheduler, stages=("s0_import",)) -> RunH
         seed_source=seed_program(SPEC),
         work_root=pathlib.Path(tmp_path),
         store=ContentStore(pathlib.Path(tmp_path) / "cas"),
-        allowed_tiers=frozenset({Tier.CHEAP}),
+        allowed_tiers=allowed_tiers,
         stages=stages,
         scheduler=scheduler,
+        plateau_patience=plateau_patience,
     )
 
 
@@ -537,3 +547,316 @@ async def test_bandit_verification_spawns_fewer_subprocesses_than_running_holdou
         graph, tmp_path, scheduler=None, max_candidates=80, stages=None, cache_namespace="subproc-ungated"
     )
     assert gated.subprocess_count < ungated.subprocess_count
+
+
+# -- plateau escalation --------------------------------------------------------
+
+
+async def test_plateau_escalation_is_off_unless_asked_for(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    harness.candidates_since_best = 10_000
+    assert harness._plateau_triggered() is False
+
+
+async def test_plateau_triggers_only_after_patience_is_exhausted(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
+    harness._since_escalation = 2
+    assert harness._plateau_triggered() is False
+    harness._since_escalation = 3
+    assert harness._plateau_triggered() is True
+
+
+async def test_escalation_forces_explore_at_the_strongest_allowed_tier(graph, tmp_path):
+    """The point of escalating: the bandit's own preference is what produced
+    the plateau, so the override ignores it and reaches for the most capable
+    tier the run is allowed."""
+    harness = await _harness(
+        graph,
+        tmp_path,
+        scheduler=build_scheduler("bandit", allowed_tiers=frozenset({Tier.CHEAP, Tier.MID, Tier.STRONG})),
+        allowed_tiers=frozenset({Tier.CHEAP, Tier.MID, Tier.STRONG}),
+        plateau_patience=2,
+    )
+    harness._since_escalation = 5
+
+    job = harness.next_job()
+    pick = job.payload
+    assert pick.arm.mode is Mode.EXPLORE
+    assert pick.arm.tier is Tier.STRONG
+    assert pick.escalated is True
+    assert pick.forced is True
+    assert harness.plateau_escalations == 1
+
+
+async def test_escalation_respects_a_cheap_only_run(graph, tmp_path):
+    """`--tiers cheap` is a spending decision. Escalation may not silently
+    promote past it."""
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=1)
+    harness._since_escalation = 4
+
+    pick = harness.next_job().payload
+    assert pick.arm.tier is Tier.CHEAP
+    assert pick.arm.mode is Mode.EXPLORE
+
+
+async def test_escalating_resets_the_counter_so_it_does_not_fire_forever(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
+    harness._since_escalation = 3
+
+    harness.next_job()
+    assert harness._since_escalation == 0
+    assert harness._plateau_triggered() is False
+    assert harness.plateau_escalations == 1
+
+
+# -- fail fast on a permanently broken adapter ---------------------------------
+
+
+async def test_a_permanently_failing_adapter_stops_the_run_instead_of_spinning(graph, tmp_path):
+    """A rejected API key trips the CircuitBreaker, which opens, half-opens
+    after its cooldown, fails again, and re-opens -- forever. No candidate is
+    produced to count against max_candidates and nothing is spent to exhaust
+    the budget, so before the give-up existed a bad key hung a real run for
+    ten minutes and would have hung a 250-candidate run indefinitely."""
+    from frontier.llm.adapter import AdapterError
+
+    class _AlwaysFails:
+        def model_for(self, tier):
+            return "broken-model"
+
+        async def propose(self, *, parts, mode, tier):
+            raise AdapterError("HTTP 400: Incorrect API key provided")
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=_AlwaysFails(),
+        config=RunConfig(
+            max_candidates=250,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import",),
+        cache_namespace="fail-fast",
+        # Below the CircuitBreaker's own threshold, so the give-up fires on
+        # the real errors rather than after several 30s cooldowns.
+        max_consecutive_generate_errors=3,
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+
+    assert report.summary.stop_reason is StopReason.FATAL
+    assert report.summary.spent_usd == decimal.Decimal(0)
+    assert report.admitted <= 1  # the seed only -- no LLM candidate ever landed
+
+
+async def test_transient_failures_do_not_trip_the_give_up(graph, tmp_path):
+    """RateLimited means try again -- a read timeout or a 429 says the
+    provider is slow, not that the run is broken. Counting it killed a
+    healthy grok-4.5 run at 18 candidates: a few slow replies tripped the
+    CircuitBreaker, its own 'every allowed tier is circuit-broken' verdict
+    counted as further failures, and the cascade hit the give-up ceiling."""
+    from frontier.llm.adapter import RateLimited
+
+    class _AlwaysRateLimited:
+        def model_for(self, tier):
+            return "slow-model"
+
+        async def propose(self, *, parts, mode, tier):
+            raise RateLimited("ReadTimeout")
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=_AlwaysRateLimited(),
+        config=RunConfig(
+            max_candidates=6,
+            budget_usd=decimal.Decimal("100"),
+            wall_clock_s=8.0,
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import",),
+        cache_namespace="transient-no-fatal",
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+    assert report.summary.stop_reason is not StopReason.FATAL
+
+
+# -- plateau stop --------------------------------------------------------------
+
+
+async def test_escalating_no_longer_hides_the_stall_from_the_report(graph, tmp_path):
+    """One counter used to serve both escalation pacing and stall reporting,
+    so every escalation reset it -- run 1's real 21-candidate flat stretch
+    was reported as 11, and a plateau stop reading it would never fire."""
+    harness = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=3)
+    harness.candidates_since_best = 9
+    harness._since_escalation = 3
+
+    harness.next_job()  # escalates
+
+    assert harness.plateau_escalations == 1
+    assert harness._since_escalation == 0, "escalation must reset its own pacing counter"
+    assert harness.candidates_since_best == 9, "escalation must not erase the real stall"
+
+
+async def test_plateau_stop_is_off_by_default(graph, tmp_path):
+    harness = await _harness(graph, tmp_path, scheduler=_bandit())
+    assert harness.plateau_stop is None
+    fired = []
+    harness.on_plateau_stop = fired.append
+    for _ in range(50):
+        harness.candidates_since_best += 1
+    assert fired == []
+
+
+async def test_a_run_that_stops_improving_ends_instead_of_spending(graph, tmp_path):
+    """The measured case: a run peaked at candidate 21 and spent ~$2.70 on
+    30 further candidates that improved nothing."""
+    from frontier.llm.fake import MutatingAdapter
+
+    report = await execute_run(
+        task=SPEC,
+        graph=graph,
+        adapter=MutatingAdapter(seed=5),
+        config=RunConfig(
+            max_candidates=200,
+            budget_usd=decimal.Decimal("100"),
+            sampler_concurrency=2,
+            evaluator_concurrency=2,
+            sample_interval_s=0.05,
+        ),
+        seed_source=seed_program(SPEC),
+        work_root=pathlib.Path(tmp_path),
+        store=ContentStore(pathlib.Path(tmp_path) / "cas"),
+        allowed_tiers=frozenset({Tier.CHEAP}),
+        stages=("s0_import", "s1_smoke"),
+        cache_namespace="plateau-stop",
+        scheduler=_bandit(),
+        plateau_stop=5,
+        install_signal_handlers=False,
+        skip_preflight=True,
+    )
+    assert report.summary.stop_reason is StopReason.PLATEAU
+    assert report.summary.candidates_admitted < 200, "it must stop early, not run to max_candidates"
+    assert report.longest_plateau >= 5
+
+
+# -- lineage-distance diversity (the graph-native answer to islands) ----------
+
+
+def _chain(harness, ids):
+    """Record `ids` as a parent->child lineage."""
+    for parent, child in itertools.pairwise(ids):
+        harness.parents[child] = parent
+
+
+async def test_lineage_distance_separates_siblings_from_strangers(graph, tmp_path):
+    """The measurement islands get by partitioning the population, taken
+    off the lineage DAG instead."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit())
+    root, a1, a2, b1 = (uuid.uuid4() for _ in range(4))
+    _chain(h, [root, a1, a2])  # a2 descends from a1 descends from root
+    _chain(h, [root, b1])  # b1 is a cousin: shares only root
+
+    close = h.lineage_distance(a2, a1)
+    far = h.lineage_distance(a2, b1)
+    assert close < far, "a child should be nearer its own parent than its cousin"
+
+
+async def test_an_unrelated_program_is_maximally_distant(graph, tmp_path):
+    h = await _harness(graph, tmp_path, scheduler=_bandit())
+    root, a1 = uuid.uuid4(), uuid.uuid4()
+    stranger = uuid.uuid4()
+    _chain(h, [root, a1])
+    assert h.lineage_distance(a1, stranger) == 1.0
+
+
+async def test_ancestor_walk_survives_a_cycle(graph, tmp_path):
+    """The DAG cannot cycle by construction, but a bug upstream must not
+    hang the sampler."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit())
+    a, b = uuid.uuid4(), uuid.uuid4()
+    h.parents[a] = b
+    h.parents[b] = a
+    assert h._ancestors(a) == {a, b}
+
+
+async def test_escalation_patches_the_most_lineage_distant_elite(graph, tmp_path):
+    """Not the incumbent. Showing the best program while asking for a
+    structurally different one anchors the model on what it should leave --
+    two escalations in the last live run changed nothing."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=2)
+
+    root = uuid.uuid4()
+    best_id, cousin_id = uuid.uuid4(), uuid.uuid4()
+    mid = uuid.uuid4()
+    _chain(h, [root, mid, best_id])  # best sits deep in one lineage
+    _chain(h, [uuid.uuid4(), cousin_id])  # cousin comes from elsewhere entirely
+
+    for cid, cell, score in ((best_id, (0, 0), 9.0), (cousin_id, (1, 1), 1.0)):
+        h.archive.consider(
+            Elite(
+                candidate_id=cid,
+                norm_hash=f"ast1:{uuid.uuid4().hex}",
+                source="# x",
+                score=score,
+                cell=cell,
+                generation=0,
+                patch_depth=0,
+            )
+        )
+    assert h.archive.best() is not None and h.archive.best().candidate_id == best_id
+
+    selection = h._lineage_distant_selection()
+    assert selection is not None
+    assert selection.base.candidate_id == cousin_id, "escalation must leave the incumbent's lineage"
+    assert selection.recipe == "lineage_distant"
+
+
+async def test_no_distant_selection_before_the_archive_has_alternatives(graph, tmp_path):
+    """With one elite there is nowhere else to go; escalation falls back to
+    the ordinary widened-context path rather than inventing a parent."""
+    h = await _harness(graph, tmp_path, scheduler=_bandit(), plateau_patience=2)
+    h.archive.consider(
+        Elite(
+            candidate_id=uuid.uuid4(),
+            norm_hash="ast1:solo",
+            source="# x",
+            score=1.0,
+            cell=(0, 0),
+            generation=0,
+            patch_depth=0,
+        )
+    )
+    assert h._lineage_distant_selection() is None
+
+
+def test_a_stalled_prompt_tells_the_model_to_stop_tuning():
+    """Each call sees one parent and no history, so the model cannot know
+    the search has stalled -- it keeps refining whatever it is handed."""
+    from frontier.llm.prompt import EvalFeedback, PromptBuilder
+
+    builder = PromptBuilder(task_name="circle_packing", contract="contract")
+    parts = builder.build(
+        parents=(),
+        mode=Mode.EXPLORE,
+        feedback=EvalFeedback(stalled_for=30, stalled_best=2.6207, stage="s2_full"),
+    )
+    text = parts.volatile_text
+    assert "30" in text
+    assert "2.6207" in text
+    assert "structurally different" in text

@@ -22,6 +22,7 @@ class Mode(enum.Enum):
     """What kind of edit the Generator is being asked for. These are the arms
     M3's bandit selects over, not separate processes."""
 
+    IDEATE = "ideate"
     EXPLORE = "explore"
     REFINE = "refine"
     RECOMBINE = "recombine"
@@ -43,6 +44,7 @@ TIER_MODELS: dict[Tier, str] = {
 # (mode, attempt) -> tier. Small mechanical edits go cheap and high-volume;
 # structural rewrites are where capability actually converts into score.
 STATIC_ROUTES: dict[tuple[Mode, int], Tier] = {
+    (Mode.IDEATE, 0): Tier.CHEAP,
     (Mode.REFINE, 0): Tier.CHEAP,
     (Mode.DEBUG, 0): Tier.CHEAP,
     (Mode.DEBUG, 1): Tier.CHEAP,

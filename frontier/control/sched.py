@@ -35,6 +35,7 @@ import math
 import random
 from typing import Protocol
 
+from frontier.archive import Admission, AdmissionKind
 from frontier.eval.cascade import CascadeResult
 from frontier.llm.routing import Mode, Tier
 
@@ -45,26 +46,75 @@ class Arm:
     tier: Tier
 
 
-def reward_for(*, admitted: bool, action_cost: decimal.Decimal, reference_cost: decimal.Decimal | None) -> float:
-    """Reward is admission scaled by relative cost efficiency.
+# What opening a previously-empty cell is worth relative to advancing the
+# global best. Deliberately well below 1.0 and deliberately above 0: novelty
+# is the reason a MAP-Elites archive exists, but a poor program landing in
+# unexplored territory is not the equal of the best program found so far.
+NOVELTY_CREDIT = 0.25
+# Floor for a real but proportionally tiny improvement, so it still outranks
+# having done nothing.
+MIN_IMPROVEMENT_CREDIT = 0.05
 
-    The cheapest arm scores 1.0 on an admission; an arm costing 4x the
-    reference must admit 4x as often to look equally good under the
-    bandit's index -- this ratio *is* the economic argument of
-    [docs/plan.md:263](docs/plan.md:263) (output tokens dominate cost, cheap
-    tiers are ~4x cheaper), expressed as a reward rather than asserted in a
-    fixed routing table.
 
-    Zero for anything that was not admitted, or when cost information is
-    unavailable or non-positive (nothing has been spent yet, or a bug
-    upstream): money spent producing nothing should never score positively,
-    and an arm that only ever produces duplicates should look bad.
+def quality_gain(admission: Admission) -> float:
+    """How much the search actually gained, in [0, 1].
+
+    M5's ablation could not detect any benefit from cost-aware routing, and
+    this is a strong candidate for why: reward used to be a *boolean*
+    admission scaled by cost, so filling an empty cell with a program scoring
+    0.31 paid exactly what advancing the frontier to 2.36 paid. An arm that
+    reliably produced mediocre-but-novel programs looked as good as one that
+    produced the best program in the run, and the bandit had no way to prefer
+    the second.
+
+    Grading it:
+
+      * advancing the global best -- the outcome the run exists for -- is 1.0
+      * opening an empty cell earns `NOVELTY_CREDIT`
+      * improving a cell's occupant scores in proportion to how far it moved,
+        measured against the archive's own score spread rather than an
+        absolute, since what counts as a large delta is task-dependent
+      * anything not admitted is 0.0
+
+    A span of zero means fewer than two elites exist, so there is no scale to
+    judge against yet; an improvement then takes full credit rather than
+    being divided by nothing.
     """
-    if not admitted or reference_cost is None:
+    if not admission.admitted:
+        return 0.0
+    if admission.kind is AdmissionKind.NEW_BEST:
+        return 1.0
+    if admission.kind is AdmissionKind.NEW_CELL:
+        return NOVELTY_CREDIT
+    if admission.span <= 0:
+        return 1.0
+    return max(MIN_IMPROVEMENT_CREDIT, min(1.0, admission.delta / admission.span))
+
+
+def reward_for(*, admission: Admission, action_cost: decimal.Decimal, reference_cost: decimal.Decimal | None) -> float:
+    """Legacy archive-quality diagnostic scaled by relative cost efficiency.
+
+    The live controller credits direct-parent score effects instead. This
+    helper remains for historical reports and compatibility tests that
+    interpret old action rows.
+
+    The cost half is unchanged and is still the economic argument of
+    [docs/plan.md:263](docs/plan.md:263): the cheapest arm scores full marks
+    for a given gain, and an arm costing 4x the reference must deliver 4x the
+    gain to look equally good. What changed is the other factor -- it used to
+    be a bare 0-or-1 on admission, and is now `quality_gain`.
+
+    Zero when nothing was gained, or when cost information is unavailable or
+    non-positive (nothing has been spent yet, or a bug upstream): money spent
+    producing nothing should never score positively, and an arm that only
+    ever produces duplicates should look bad.
+    """
+    gain = quality_gain(admission)
+    if gain <= 0 or reference_cost is None:
         return 0.0
     if action_cost <= 0 or reference_cost <= 0:
         return 0.0
-    return float(reference_cost / action_cost)
+    return gain * float(reference_cost / action_cost)
 
 
 class CostTracker:
@@ -120,19 +170,10 @@ class DiscountedUCB:
     epsilon-branch's random draw happens to land on the same arm UCB would
     have picked anyway.
 
-    `c=0.2`, not UCB1's textbook `c=1.0` -- measured, not assumed, during
-    PR7's convergence testing. `reward_for`'s reward is 0 on every pull that
-    isn't admitted, so an arm's discounted mean tracks its admission rate,
-    which R2 already found runs a few percent on real tasks
-    (docs/plan.md's R2, and PR4's measured 3-4%). At `c=1.0`, the exploration
-    bonus `c*sqrt(log(N)/n)` (order ~0.1-0.2 at the pull counts a real run
-    reaches) dwarfs mean-reward gaps that size, and the index stops
-    discriminating -- confirmed directly against ModeBiasedAdapter: `c=1.0`
-    picked the actual best mode in roughly half of repeated trials (barely
-    better than chance among three arms), `c=0.2` in the large majority.
-    Tasks with denser rewards than this one lose little by it -- a smaller
-    exploration bonus mainly means committing to a clear winner slightly
-    sooner.
+    The run harness supplies a direction-aware, clipped score effect versus
+    the direct code parent, normalized per dollar. Archive-cell novelty is
+    deliberately absent from this optimization reward; it is enforced by
+    the separate diversity floor.
     """
 
     def __init__(
@@ -140,7 +181,7 @@ class DiscountedUCB:
         arms: tuple[Arm, ...],
         *,
         gamma: float = 0.97,
-        c: float = 0.2,
+        c: float = 0.05,
         epsilon: float = 0.1,
         warmup_rounds: int = 2,
     ) -> None:
@@ -247,6 +288,11 @@ class ScheduledPick:
     # (RunHarness._explore_floor_triggered), so generate() can record that
     # this pick was forced rather than the bandit's free choice.
     forced: bool = False
+    # True when the *plateau* override produced this pick. Implies `forced`,
+    # but kept separate: a floor pick is routine budget shaping, while an
+    # escalation says the search has stalled and generate() widens the
+    # context recipe on the strength of it.
+    escalated: bool = False
 
 
 def build_scheduler(name: str, *, allowed_tiers: frozenset[Tier]) -> DiscountedUCB | None:
@@ -257,7 +303,9 @@ def build_scheduler(name: str, *, allowed_tiers: frozenset[Tier]) -> DiscountedU
     `allowed_tiers`, which is also what makes a single-tier run degrade to a
     clean mode-only bandit -- the milestone's own stated validation case.
 
-    DEBUG is excluded from the arm set for the same reason it's excluded from
+    IDEATE is scheduled by the approach population's quota and DEBUG by its
+    exact-failure retry queue; both are excluded from the bandit for the same
+    reason DEBUG was previously excluded from
     `_COLD_START_MODES`: it needs the failure-retry loop, which is M4.
     """
     if name == "static":

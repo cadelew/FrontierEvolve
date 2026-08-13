@@ -21,6 +21,7 @@ import psycopg
 from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
+from frontier.approach import Approach, ApproachCredit
 from frontier.eval.key import CacheKeyInputs
 from frontier.types import EvalResult, EvalStatus, Metric, MetricDirection
 
@@ -39,15 +40,16 @@ async def insert_run(
     cache_namespace: str,
     seed: int,
     budget_usd: decimal.Decimal,
+    campaign_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
     run_id = uuid.uuid4()
     await cx.execute(
         """
         INSERT INTO run (id, task_name, config, runtime_image, machine_class, harness_version,
-                         normalizer_version, cache_namespace, seed, budget_usd, status)
+                         normalizer_version, cache_namespace, seed, budget_usd, campaign_id, status)
         VALUES (%(id)s, %(task_name)s, %(config)s, %(runtime_image)s, %(machine_class)s,
                 %(harness_version)s, %(normalizer_version)s, %(cache_namespace)s, %(seed)s,
-                %(budget_usd)s, 'running')
+                %(budget_usd)s, %(campaign_id)s, 'running')
         """,
         {
             "id": run_id,
@@ -60,6 +62,7 @@ async def insert_run(
             "cache_namespace": cache_namespace,
             "seed": seed,
             "budget_usd": budget_usd,
+            "campaign_id": campaign_id,
         },
     )
     return run_id
@@ -81,6 +84,12 @@ class RunRow:
     normalizer_version: str
     cache_namespace: str
     status: str
+    # Both are cache-key components. Anything re-evaluating a finished run's
+    # candidates (post-hoc verification, say) has to reproduce them exactly
+    # or every memo lookup misses and the work is redone from scratch.
+    machine_class: str
+    seed: int
+    campaign_id: uuid.UUID | None
 
 
 async def get_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> RunRow | None:
@@ -89,13 +98,468 @@ async def get_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> Ru
     row = await (
         await cx.execute(
             """
-            SELECT id, task_name, runtime_image, harness_version, normalizer_version, cache_namespace, status
+            SELECT id, task_name, runtime_image, harness_version, normalizer_version, cache_namespace,
+                   status, machine_class, seed, campaign_id
               FROM run WHERE id = %s
             """,
             (run_id,),
         )
     ).fetchone()
     return RunRow(**row) if row is not None else None
+
+
+async def get_or_create_campaign(cx: psycopg.AsyncConnection[DictRow], *, task_name: str, name: str) -> uuid.UUID:
+    campaign_id = uuid.uuid4()
+    row = await (
+        await cx.execute(
+            """
+            INSERT INTO campaign (id, task_name, name)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (task_name, name) DO UPDATE SET name = EXCLUDED.name
+            RETURNING id
+            """,
+            (campaign_id, task_name, name),
+        )
+    ).fetchone()
+    assert row is not None
+    return row["id"]
+
+
+# -- approaches and campaigns ----------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ApproachRow:
+    id: uuid.UUID
+    origin_run_id: uuid.UUID
+    campaign_id: uuid.UUID | None
+    title: str
+    hypothesis: str
+    mechanism: str
+    implementation_steps: tuple[str, ...]
+    required_capabilities: tuple[str, ...]
+    risks: tuple[str, ...]
+    inherited: bool
+
+    def to_approach(self) -> Approach:
+        return Approach(
+            id=self.id,
+            title=self.title,
+            hypothesis=self.hypothesis,
+            mechanism=self.mechanism,
+            implementation_steps=self.implementation_steps,
+            required_capabilities=self.required_capabilities,
+            risks=self.risks,
+            inherited=self.inherited,
+        )
+
+
+async def insert_approach(
+    cx: psycopg.AsyncConnection[DictRow],
+    *,
+    run_id: uuid.UUID,
+    campaign_id: uuid.UUID | None,
+    task_name: str,
+    approach: Approach,
+    inherited: bool = False,
+) -> uuid.UUID | None:
+    approach_id = approach.id or uuid.uuid4()
+    row = await (
+        await cx.execute(
+            """
+            INSERT INTO approach (
+                id, origin_run_id, campaign_id, task_name, norm_hash, title, hypothesis,
+                mechanism, implementation_steps, required_capabilities, risks, inherited)
+            VALUES (%(id)s, %(run_id)s, %(campaign_id)s, %(task_name)s, %(norm_hash)s,
+                    %(title)s, %(hypothesis)s, %(mechanism)s, %(steps)s, %(capabilities)s,
+                    %(risks)s, %(inherited)s)
+            ON CONFLICT (origin_run_id, norm_hash) DO NOTHING
+            RETURNING id
+            """,
+            {
+                "id": approach_id,
+                "run_id": run_id,
+                "campaign_id": campaign_id,
+                "task_name": task_name,
+                "norm_hash": approach.norm_hash,
+                "title": approach.title,
+                "hypothesis": approach.hypothesis,
+                "mechanism": approach.mechanism,
+                "steps": Jsonb(list(approach.implementation_steps)),
+                "capabilities": Jsonb(list(approach.required_capabilities)),
+                "risks": Jsonb(list(approach.risks)),
+                "inherited": inherited,
+            },
+        )
+    ).fetchone()
+    return row["id"] if row is not None else None
+
+
+async def approaches_for_run(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> list[ApproachRow]:
+    rows = await (
+        await cx.execute(
+            """
+            SELECT id, origin_run_id, campaign_id, title, hypothesis, mechanism,
+                   implementation_steps, required_capabilities, risks, inherited
+              FROM approach WHERE origin_run_id = %s ORDER BY created_at, id
+            """,
+            (run_id,),
+        )
+    ).fetchall()
+    return [
+        ApproachRow(
+            **{
+                **row,
+                "implementation_steps": tuple(row["implementation_steps"]),
+                "required_capabilities": tuple(row["required_capabilities"]),
+                "risks": tuple(row["risks"]),
+            }
+        )
+        for row in rows
+    ]
+
+
+async def campaign_approaches(
+    cx: psycopg.AsyncConnection[DictRow], campaign_id: uuid.UUID, *, limit: int = 12
+) -> list[ApproachRow]:
+    rows = await (
+        await cx.execute(
+            """
+            SELECT a.id, a.origin_run_id, a.campaign_id, a.title, a.hypothesis, a.mechanism,
+                   a.implementation_steps, a.required_capabilities, a.risks, a.inherited,
+                   COALESCE(sum(at.effect), 0) / (count(at.effect) + 2) AS credit
+              FROM approach a
+              LEFT JOIN approach_attempt at ON at.approach_id = a.id AND at.effect IS NOT NULL
+             WHERE a.campaign_id = %s
+             GROUP BY a.id
+             ORDER BY (count(at.effect) >= 2) DESC, credit DESC, a.created_at DESC
+             LIMIT %s
+            """,
+            (campaign_id, limit),
+        )
+    ).fetchall()
+    return [
+        ApproachRow(
+            id=row["id"],
+            origin_run_id=row["origin_run_id"],
+            campaign_id=row["campaign_id"],
+            title=row["title"],
+            hypothesis=row["hypothesis"],
+            mechanism=row["mechanism"],
+            implementation_steps=tuple(row["implementation_steps"]),
+            required_capabilities=tuple(row["required_capabilities"]),
+            risks=tuple(row["risks"]),
+            inherited=row["inherited"],
+        )
+        for row in rows
+    ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class CampaignCandidateRow:
+    candidate_id: uuid.UUID
+    norm_hash: str
+    cell: tuple[int, ...]
+    score: float
+    generation: int
+    patch_depth: int
+    approach_id: uuid.UUID | None
+
+
+async def campaign_candidates(
+    cx: psycopg.AsyncConnection[DictRow],
+    campaign_id: uuid.UUID,
+    *,
+    current_run_id: uuid.UUID,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+    promotion_repeats: int,
+) -> list[CampaignCandidateRow]:
+    """Previously promotion-confirmed campaign programs, best first.
+
+    These rows only choose roots. Every selected source is copied into the
+    new run and evaluated again before it can become a parent.
+    """
+    order = "DESC" if direction is MetricDirection.MAXIMIZE else "ASC"
+    rows = await (
+        await cx.execute(
+            f"""
+            SELECT c.id AS candidate_id, c.norm_hash,
+                   c.features -> 'cell' AS cell, c.generation, c.patch_depth,
+                   COALESCE(
+                       (c.features #>> '{{descriptors,promotion_mean}}')::float8,
+                       (e.metrics -> %(metric)s ->> 'mean')::float8
+                   ) AS score,
+                   (array_agg(impl.dst_id ORDER BY impl.dst_id) FILTER (WHERE impl.dst_id IS NOT NULL))[1]
+                       AS approach_id
+              FROM candidate c
+              JOIN run r ON r.id = c.run_id
+              JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+              JOIN evaluation e ON e.id = ev.dst_id
+              LEFT JOIN edge impl ON impl.src_id = c.id AND impl.kind = 'implements'
+             WHERE r.campaign_id = %(campaign_id)s
+               AND r.id <> %(current_run_id)s
+               AND e.task_name = %(task_name)s
+               AND e.stage = %(stage)s
+               AND e.status = 'ok'
+               AND e.metrics ? %(metric)s
+               AND c.features ? 'cell'
+               AND COALESCE((c.features #>> '{{descriptors,promotion_n}}')::float8, 0) >= %(promotion_repeats)s
+             GROUP BY c.id, e.id
+             ORDER BY score {order}, c.created_at DESC
+            """,
+            {
+                "campaign_id": campaign_id,
+                "current_run_id": current_run_id,
+                "task_name": task_name,
+                "stage": stage,
+                "metric": metric,
+                "promotion_repeats": promotion_repeats,
+            },
+        )
+    ).fetchall()
+    return [
+        CampaignCandidateRow(
+            candidate_id=row["candidate_id"],
+            norm_hash=row["norm_hash"],
+            cell=tuple(row["cell"]),
+            score=float(row["score"]),
+            generation=row["generation"],
+            patch_depth=row["patch_depth"],
+            approach_id=row["approach_id"],
+        )
+        for row in rows
+    ]
+
+
+async def candidate_passed_verification(
+    cx: psycopg.AsyncConnection[DictRow],
+    candidate_id: uuid.UUID,
+    requirements: Sequence[tuple[str, int]],
+) -> bool:
+    """True only when every held-out stage recorded all declared shards."""
+    for stage, shard_count in requirements:
+        row = await (
+            await cx.execute(
+                """
+                SELECT count(DISTINCT e.shard_id) AS passed
+                  FROM edge ev
+                  JOIN evaluation e ON e.id = ev.dst_id
+                 WHERE ev.src_id = %s AND ev.kind = 'evaluated_by'
+                   AND e.stage = %s AND e.status = 'ok'
+                """,
+                (candidate_id, stage),
+            )
+        ).fetchone()
+        if row is None or int(row["passed"]) < shard_count:
+            return False
+    return True
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ApproachStats:
+    approach_id: uuid.UUID
+    title: str
+    attempts: int
+    successes: int
+    effect: float
+    confidence: float
+    cost_usd: decimal.Decimal
+    inherited_usage: int
+    required_capabilities: tuple[str, ...]
+
+    @property
+    def pass_rate(self) -> float:
+        return self.successes / self.attempts if self.attempts else 0.0
+
+
+async def approach_stats(
+    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, run_id: uuid.UUID | None = None
+) -> list[ApproachStats]:
+    rows = await (
+        await cx.execute(
+            """
+            SELECT a.id AS approach_id, a.title, a.required_capabilities,
+                   stats.attempts, stats.successes,
+                   stats.effect_sum / (stats.attempts + 2) AS effect,
+                   stats.attempts::float8 / (stats.attempts + 2) AS confidence,
+                   stats.cost_usd, inherited.inherited_usage
+              FROM approach a
+              CROSS JOIN LATERAL (
+                   SELECT count(effect) AS attempts,
+                          count(effect) FILTER (WHERE evaluated_ok) AS successes,
+                          COALESCE(sum(effect), 0) AS effect_sum,
+                          COALESCE(sum(cost_usd), 0) AS cost_usd
+                     FROM approach_attempt
+                    WHERE approach_id = a.id
+                      AND (%(run_id)s::uuid IS NULL OR run_id = %(run_id)s)
+              ) stats
+              CROSS JOIN LATERAL (
+                   SELECT count(DISTINCT inherited_edge.src_id) AS inherited_usage
+                     FROM edge impl
+                     JOIN edge inherited_edge ON inherited_edge.kind = 'inherited_from'
+                                              AND inherited_edge.src_id = impl.src_id
+                     JOIN candidate inherited_candidate ON inherited_candidate.id = impl.src_id
+                    WHERE impl.kind = 'implements' AND impl.dst_id = a.id
+                      AND (%(run_id)s::uuid IS NULL OR inherited_candidate.run_id = %(run_id)s)
+              ) inherited
+             WHERE a.task_name = %(task_name)s
+               AND (%(run_id)s::uuid IS NULL OR a.origin_run_id = %(run_id)s OR stats.attempts > 0)
+             ORDER BY (stats.attempts >= 2) DESC, effect DESC, stats.attempts DESC, a.title
+            """,
+            {"task_name": task_name, "run_id": run_id},
+        )
+    ).fetchall()
+    return [
+        ApproachStats(
+            approach_id=row["approach_id"],
+            title=row["title"],
+            attempts=int(row["attempts"]),
+            successes=int(row["successes"]),
+            effect=float(row["effect"]),
+            confidence=float(row["confidence"]),
+            cost_usd=row["cost_usd"],
+            inherited_usage=int(row["inherited_usage"]),
+            required_capabilities=tuple(row["required_capabilities"]),
+        )
+        for row in rows
+    ]
+
+
+async def import_failure_signatures(
+    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, run_id: uuid.UUID | None = None
+) -> list[str]:
+    rows = await (
+        await cx.execute(
+            """
+            SELECT e.failure_signature
+              FROM evaluation e
+             WHERE e.task_name = %(task_name)s
+               AND e.failure_signature IS NOT NULL
+               AND (%(run_id)s::uuid IS NULL OR EXISTS (
+                    SELECT 1 FROM edge ev
+                    JOIN candidate c ON c.id = ev.src_id
+                    WHERE ev.kind = 'evaluated_by' AND ev.dst_id = e.id AND c.run_id = %(run_id)s))
+            """,
+            {"task_name": task_name, "run_id": run_id},
+        )
+    ).fetchall()
+    return [row["failure_signature"] for row in rows]
+
+
+async def create_approach_attempt(
+    cx: psycopg.AsyncConnection[DictRow],
+    *,
+    run_id: uuid.UUID,
+    approach_id: uuid.UUID,
+    action_id: uuid.UUID | None,
+    parent_candidate_id: uuid.UUID | None,
+    parent_score: float | None,
+    cost_usd: decimal.Decimal = decimal.Decimal(0),
+    inherited: bool = False,
+) -> uuid.UUID:
+    attempt_id = uuid.uuid4()
+    await cx.execute(
+        """
+        INSERT INTO approach_attempt (
+            id, run_id, approach_id, action_id, parent_candidate_id, parent_score, cost_usd, inherited)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (attempt_id, run_id, approach_id, action_id, parent_candidate_id, parent_score, cost_usd, inherited),
+    )
+    return attempt_id
+
+
+async def link_approach_attempt_candidate(
+    cx: psycopg.AsyncConnection[DictRow], attempt_id: uuid.UUID, candidate_id: uuid.UUID
+) -> None:
+    await cx.execute("UPDATE approach_attempt SET candidate_id = %s WHERE id = %s", (candidate_id, attempt_id))
+
+
+async def finish_approach_attempt(
+    cx: psycopg.AsyncConnection[DictRow],
+    attempt_id: uuid.UUID,
+    *,
+    child_score: float | None,
+    effect: float,
+    evaluated_ok: bool,
+    failure_kind: str | None = None,
+) -> None:
+    await cx.execute(
+        """
+        UPDATE approach_attempt
+           SET child_score = %s, effect = %s, evaluated_ok = %s,
+               failure_kind = %s, finished_at = now()
+         WHERE id = %s
+        """,
+        (child_score, effect, evaluated_ok, failure_kind, attempt_id),
+    )
+
+
+async def approach_credits(
+    cx: psycopg.AsyncConnection[DictRow], approach_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, ApproachCredit]:
+    if not approach_ids:
+        return {}
+    rows = await (
+        await cx.execute(
+            """
+            SELECT approach_id, count(effect) AS attempts,
+                   count(*) FILTER (WHERE evaluated_ok) AS successes,
+                   COALESCE(sum(effect), 0) AS effect_sum
+              FROM approach_attempt
+             WHERE approach_id = ANY(%s) AND effect IS NOT NULL
+             GROUP BY approach_id
+            """,
+            (list(approach_ids),),
+        )
+    ).fetchall()
+    out = {
+        row["approach_id"]: ApproachCredit(
+            attempts=int(row["attempts"]), successes=int(row["successes"]), effect_sum=float(row["effect_sum"])
+        )
+        for row in rows
+    }
+    for approach_id in approach_ids:
+        out.setdefault(approach_id, ApproachCredit(0, 0, 0.0))
+    return out
+
+
+async def find_finished_ablation_run(
+    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, ablation_label: str, seed: int, machine_class: str
+) -> uuid.UUID | None:
+    """Resume support for `frontier ablate`: a (config, seed) cell that
+    already completed should not be re-run and re-billed. `status =
+    'finished'` is set exactly once, by `finish_run`, regardless of which
+    `stop_reason` ended the run -- a run interrupted mid-flight (crash,
+    kill -9) never reaches it and is correctly treated as not done.
+
+    Also scoped by `machine_class`: a free harness-validation matrix on the
+    fake adapter and a live matrix on the real one use the same task,
+    labels, and seed range on purpose (so the same command validates and
+    then runs for real). Without this, a live run would see the free
+    matrix's already-finished cells and silently skip every one of them --
+    spending nothing and reporting fake data as if it were real. `frontier
+    ablate` gives fake and live matrices distinct machine_class values for
+    exactly this reason.
+    """
+    row = await (
+        await cx.execute(
+            """
+            SELECT id FROM run
+             WHERE task_name = %(task_name)s AND seed = %(seed)s
+               AND config ->> 'ablation_label' = %(ablation_label)s
+               AND machine_class = %(machine_class)s
+               AND status = 'finished'
+             ORDER BY started_at DESC
+             LIMIT 1
+            """,
+            {"task_name": task_name, "seed": seed, "ablation_label": ablation_label, "machine_class": machine_class},
+        )
+    ).fetchone()
+    return row["id"] if row is not None else None
 
 
 async def add_spend(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID, usd: decimal.Decimal) -> decimal.Decimal:
@@ -637,7 +1101,10 @@ async def archive_rows(
             SELECT DISTINCT ON (c.features ->> 'cell')
                    c.id AS candidate_id, c.norm_hash, c.features -> 'cell' AS cell,
                    c.generation, c.patch_depth,
-                   (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+                   COALESCE(
+                       (c.features #>> '{{descriptors,promotion_mean}}')::float8,
+                       (e.metrics -> %(metric)s ->> 'mean')::float8
+                   ) AS score
               FROM candidate c
               JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
               JOIN evaluation e ON e.id = ev.dst_id
@@ -673,6 +1140,71 @@ async def candidate_hashes(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UU
         await cx.execute("SELECT exact_hash, norm_hash FROM candidate WHERE run_id = %s", (run_id,))
     ).fetchall()
     return [(r["exact_hash"], r["norm_hash"]) for r in rows]
+
+
+async def implemented_approaches(cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.UUID) -> set[uuid.UUID]:
+    rows = await (
+        await cx.execute(
+            "SELECT dst_id FROM edge WHERE src_id = %s AND kind = 'implements'",
+            (candidate_id,),
+        )
+    ).fetchall()
+    return {row["dst_id"] for row in rows}
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ApproachCandidateRow:
+    candidate_id: uuid.UUID
+    approach_id: uuid.UUID
+    norm_hash: str
+    generation: int
+    patch_depth: int
+    cell: tuple[int, ...] | None
+    score: float | None
+    failure_kind: str | None
+    failure_signature: str | None
+    failure_stage: str | None
+
+
+async def approach_candidates_for_resume(
+    cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID
+) -> list[ApproachCandidateRow]:
+    rows = await (
+        await cx.execute(
+            """
+            SELECT at.candidate_id, at.approach_id, c.norm_hash, c.generation, c.patch_depth,
+                   c.features -> 'cell' AS cell, at.child_score AS score, at.failure_kind,
+                   failed.failure_signature, failed.stage AS failure_stage
+              FROM approach_attempt at
+              JOIN candidate c ON c.id = at.candidate_id
+              LEFT JOIN LATERAL (
+                   SELECT e.failure_signature, e.stage
+                     FROM edge ev
+                     JOIN evaluation e ON e.id = ev.dst_id
+                    WHERE ev.kind = 'evaluated_by' AND ev.src_id = c.id AND e.status = 'failed'
+                    ORDER BY e.created_at DESC LIMIT 1
+              ) failed ON true
+             WHERE at.run_id = %s AND at.candidate_id IS NOT NULL
+             ORDER BY at.created_at, at.id
+            """,
+            (run_id,),
+        )
+    ).fetchall()
+    return [
+        ApproachCandidateRow(
+            candidate_id=row["candidate_id"],
+            approach_id=row["approach_id"],
+            norm_hash=row["norm_hash"],
+            generation=row["generation"],
+            patch_depth=row["patch_depth"],
+            cell=tuple(row["cell"]) if row["cell"] is not None else None,
+            score=float(row["score"]) if row["score"] is not None else None,
+            failure_kind=row["failure_kind"],
+            failure_signature=row["failure_signature"],
+            failure_stage=row["failure_stage"],
+        )
+        for row in rows
+    ]
 
 
 async def inspired_by(cx: psycopg.AsyncConnection[DictRow], candidate_id: uuid.UUID) -> list[uuid.UUID]:
@@ -897,10 +1429,9 @@ async def set_action_reward(cx: psycopg.AsyncConnection[DictRow], action_id: uui
 
     Written separately from `complete_action`, and later: `complete_action`
     fires right after the LLM reply, before the gate has run and long before
-    the candidate (if any) has been evaluated. Reward depends on both --
-    `frontier.control.sched.reward_for` needs to know whether the candidate
-    was admitted to the archive -- so it can only be known once
-    `RunHarness._register_result` has called `Archive.consider`.
+    the candidate (if any) has been evaluated. The direction-aware score
+    effect versus its direct parent can only be known once
+    `RunHarness._register_result` has the evaluation result.
     """
     await cx.execute("UPDATE action SET reward = %s WHERE id = %s", (reward, action_id))
 
@@ -915,7 +1446,7 @@ class StrategyStats:
     `mean_reward` is the bandit's own signal (`action.reward`, written by
     `set_action_reward`); `mean_delta`/`improved` are the score-based
     signal `recipe_attribution` already reports. Carrying both lets a
-    caller check whether the bandit's proxy (admission, cost-normalized)
+    caller check whether the bandit's signal (parent effect, cost-normalized)
     agrees with the ground truth (did the score actually improve) --
     they are not required to move together, and a strategy that diverges
     is itself worth seeing.
@@ -1128,3 +1659,260 @@ async def bandit_health(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID)
     total = row["total_cost"]
     fraction = float(row["explore_cost"] or 0) / float(total) if total else None
     return BanditHealth(unresolved=row["unresolved"], explore_spend_fraction=fraction)
+
+
+# -- M5: the ablation harness's remaining reported metrics -------------------
+
+
+async def best_verified_score(
+    cx: psycopg.AsyncConnection[DictRow],
+    run_id: uuid.UUID,
+    *,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+) -> float | None:
+    """The best value of `metric` actually measured at `stage` -- a
+    verification (held-out) stage, not the scoring stage `best_score`
+    reads. Distinct numbers on purpose: a candidate can score well during
+    search and still not hold up against held-out data, which is the whole
+    reason `s3_holdout`-style stages exist. `None` if nothing in this run
+    was ever verified.
+    """
+    order = "DESC" if direction is MetricDirection.MAXIMIZE else "ASC"
+    row = await (
+        await cx.execute(
+            f"""
+            SELECT (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+              FROM candidate c
+              JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+              JOIN evaluation e ON e.id = ev.dst_id
+             WHERE c.run_id = %(run_id)s AND e.task_name = %(task_name)s AND e.stage = %(stage)s
+               AND e.status = 'ok' AND e.metrics ? %(metric)s
+             ORDER BY score {order}
+             LIMIT 1
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage, "metric": metric},
+        )
+    ).fetchone()
+    return row["score"] if row is not None else None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class FailureFamilyStats:
+    """How often a failure in this run is a *repeat* of one already seen,
+    rather than a new kind -- the plan's "repeated failure-family rate"
+    (docs/plan.md:516). `None` rate when nothing failed: 0/0 is not the
+    same claim as "every failure was unique."""
+
+    total_failed: int
+    distinct_signatures: int
+    repeated: int
+
+    @property
+    def repeated_rate(self) -> float | None:
+        return self.repeated / self.total_failed if self.total_failed else None
+
+
+async def failure_family_rate(cx: psycopg.AsyncConnection[DictRow], run_id: uuid.UUID) -> FailureFamilyStats:
+    """Grouped by `evaluation.failure_signature`, scoped through this run's
+    own `evaluated_by` edges rather than `evaluation.first_run_id` -- the
+    memo can serve an evaluation first written by a different run, and
+    first_run_id would then misattribute it away from every later run that
+    actually saw the failure.
+    """
+    rows = await (
+        await cx.execute(
+            """
+            SELECT e.failure_signature, count(*) AS n
+              FROM candidate c
+              JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+              JOIN evaluation e ON e.id = ev.dst_id
+             WHERE c.run_id = %s AND e.status = 'failed' AND e.failure_signature IS NOT NULL
+             GROUP BY e.failure_signature
+            """,
+            (run_id,),
+        )
+    ).fetchall()
+    total = sum(r["n"] for r in rows)
+    repeated = sum(r["n"] - 1 for r in rows if r["n"] > 1)
+    return FailureFamilyStats(total_failed=total, distinct_signatures=len(rows), repeated=repeated)
+
+
+# -- M5: the ablation ladder ------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TopCandidateRow:
+    candidate_id: uuid.UUID
+    norm_hash: str
+    score: float
+
+
+async def top_candidates_by_score(
+    cx: psycopg.AsyncConnection[DictRow],
+    run_id: uuid.UUID,
+    *,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+    limit: int,
+) -> list[TopCandidateRow]:
+    """This run's best `limit` candidates by their *scoring*-stage score.
+
+    The entry point for equal-N post-hoc verification. A run under
+    `--scheduler static` verifies every candidate it evaluates, while one
+    under the M3 bandit verifies only those its `VerifyPolicy` admits -- so
+    comparing their `best_verified_score` compares a max over ~50 samples
+    against a max over ~5, which extreme-value statistics alone will
+    separate even for identical underlying quality. Selecting a fixed N per
+    run by scoring rank, then verifying exactly those, removes that.
+
+    `DISTINCT ON` collapses a candidate's several evaluations at the stage
+    (a memo re-serve writes another `evaluated_by` edge) to its best one,
+    so a candidate cannot occupy two of the N slots.
+    """
+    order = "DESC" if direction is MetricDirection.MAXIMIZE else "ASC"
+    rows = await (
+        await cx.execute(
+            f"""
+            SELECT id, norm_hash, score FROM (
+                SELECT DISTINCT ON (c.id) c.id AS id, c.norm_hash AS norm_hash,
+                       (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+                  FROM candidate c
+                  JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+                  JOIN evaluation e ON e.id = ev.dst_id
+                 WHERE c.run_id = %(run_id)s AND e.task_name = %(task_name)s AND e.stage = %(stage)s
+                   AND e.status = 'ok' AND e.metrics ? %(metric)s
+                 ORDER BY c.id, score {order}
+            ) best_per_candidate
+             ORDER BY score {order}
+             LIMIT %(limit)s
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage, "metric": metric, "limit": limit},
+        )
+    ).fetchall()
+    return [TopCandidateRow(candidate_id=r["id"], norm_hash=r["norm_hash"], score=r["score"]) for r in rows]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class AblationCellRow:
+    """One finished (config, seed) cell of `frontier ablate`'s matrix."""
+
+    run_id: uuid.UUID
+    ablation_label: str
+    seed: int
+    spent_usd: decimal.Decimal
+    stop_reason: str | None
+
+
+async def ablation_cells(
+    cx: psycopg.AsyncConnection[DictRow], *, task_name: str, machine_class: str
+) -> list[AblationCellRow]:
+    """Every finished run of `task_name` tagged with an ablation label,
+    identified via `config ->> 'ablation_label'` rather than a dedicated
+    column -- the tag is a `frontier ablate` convention, not a property the
+    schema needs to know about, the same reasoning as `recipe`/`scheduler`
+    already living in `config` JSONB.
+
+    Scoped by `machine_class` for the same reason `find_finished_ablation_run`
+    is: a fake-adapter validation matrix and a live one share every other
+    identifier on purpose, and averaging them together would silently blend
+    free harness-validation data into the real cross-seed comparison.
+    """
+    rows = await (
+        await cx.execute(
+            """
+            SELECT id, config ->> 'ablation_label' AS ablation_label, seed, spent_usd, stop_reason
+              FROM run
+             WHERE task_name = %(task_name)s AND machine_class = %(machine_class)s
+               AND status = 'finished' AND config ->> 'ablation_label' IS NOT NULL
+             ORDER BY (config ->> 'ablation_label'), seed
+            """,
+            {"task_name": task_name, "machine_class": machine_class},
+        )
+    ).fetchall()
+    return [
+        AblationCellRow(
+            run_id=r["id"],
+            ablation_label=r["ablation_label"],
+            seed=r["seed"],
+            spent_usd=r["spent_usd"],
+            stop_reason=r["stop_reason"],
+        )
+        for r in rows
+    ]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TimelineRow:
+    """One scored candidate of a run, in the order it was produced."""
+
+    candidate_id: uuid.UUID
+    ordinal: int
+    score: float
+    is_new_best: bool
+    mode: str | None
+    cost_usd: decimal.Decimal | None
+
+
+async def run_timeline(
+    cx: psycopg.AsyncConnection[DictRow],
+    run_id: uuid.UUID,
+    *,
+    task_name: str,
+    metric: str,
+    stage: str,
+    direction: MetricDirection,
+) -> list[TimelineRow]:
+    """Every scored candidate of a run in creation order, flagged where it
+    advanced the best score.
+
+    The retrieval half of keeping a lineage graph at all: the run reports a
+    single best number, and reconstructing *when* the search moved -- and
+    which program did it -- otherwise meant writing ad-hoc SQL every time.
+    """
+    running = "MAX" if direction is MetricDirection.MAXIMIZE else "MIN"
+    better = ">" if direction is MetricDirection.MAXIMIZE else "<"
+    rows = await (
+        await cx.execute(
+            f"""
+            WITH scored AS (
+                SELECT DISTINCT ON (c.id) c.id, c.created_at,
+                       (e.metrics -> %(metric)s ->> 'mean')::float8 AS score
+                  FROM candidate c
+                  JOIN edge ev ON ev.src_id = c.id AND ev.kind = 'evaluated_by'
+                  JOIN evaluation e ON e.id = ev.dst_id
+                 WHERE c.run_id = %(run_id)s AND e.task_name = %(task_name)s AND e.stage = %(stage)s
+                   AND e.status = 'ok' AND e.metrics ? %(metric)s
+                 ORDER BY c.id, score {"DESC" if direction is MetricDirection.MAXIMIZE else "ASC"}
+            ), ranked AS (
+                SELECT id, created_at, score,
+                       row_number() OVER (ORDER BY created_at) AS ordinal,
+                       {running}(score) OVER (ORDER BY created_at
+                           ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior_best
+                  FROM scored
+            )
+            SELECT r.id, r.ordinal, r.score,
+                   (r.prior_best IS NULL OR r.score {better} r.prior_best) AS is_new_best,
+                   a.mode, a.cost_usd
+              FROM ranked r
+              LEFT JOIN action a ON a.candidate_id = r.id AND a.kind = 'generate'
+             ORDER BY r.ordinal
+            """,
+            {"run_id": run_id, "task_name": task_name, "stage": stage, "metric": metric},
+        )
+    ).fetchall()
+    return [
+        TimelineRow(
+            candidate_id=r["id"],
+            ordinal=r["ordinal"],
+            score=r["score"],
+            is_new_best=bool(r["is_new_best"]),
+            mode=r["mode"],
+            cost_usd=r["cost_usd"],
+        )
+        for r in rows
+    ]

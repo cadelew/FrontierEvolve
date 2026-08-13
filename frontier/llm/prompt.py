@@ -105,18 +105,17 @@ sample.
 Given this program:
 
 ```python
-def pack(n):
-    r = 1.0 / (2 * n)
-    return [(0.5, 0.5, r) for _ in range(n)]
+def normalize(values):
+    scale = max(len(values), 1)
+    return [value / scale for value in values]
 ```
 
-To change the radius formula:
+To make the scale explicitly floating point:
 
 <<<<<<< SEARCH
-    r = 1.0 / (2 * n)
+    scale = max(len(values), 1)
 =======
-    import math
-    r = 1.0 / (2 * math.ceil(math.sqrt(n)))
+    scale = float(max(len(values), 1))
 >>>>>>> REPLACE
 
 ### A block that is rejected for ambiguity
@@ -149,9 +148,9 @@ x = compute_v2()
 This is discarded, because SEARCH and REPLACE are identical:
 
 <<<<<<< SEARCH
-    return circles
+    return results
 =======
-    return circles
+    return results
 >>>>>>> REPLACE
 
 If you have no change worth making, say so in one short line instead of
@@ -164,15 +163,15 @@ because a large SEARCH has more surface area to mismatch on. Each block is
 matched independently against the original program:
 
 <<<<<<< SEARCH
-    cols = int(n ** 0.5)
+    limit = len(values)
 =======
-    cols = math.ceil(math.sqrt(n))
+    limit = min(len(values), configured_limit)
 >>>>>>> REPLACE
 
 <<<<<<< SEARCH
-    return circles
+    return results
 =======
-    return circles[:n]
+    return results[:limit]
 >>>>>>> REPLACE
 
 The blocks may appear in any order. They must not edit overlapping regions of
@@ -192,21 +191,15 @@ To replace a function entirely, make the SEARCH its full current text --
 `def` line in both, so the block is anchored somewhere unique:
 
 <<<<<<< SEARCH
-def pack(n):
-    r = 1.0 / (2 * n)
-    return [(0.5, 0.5, r) for _ in range(n)]
-=======
-def pack(n):
-    import math
-
-    cols = math.ceil(math.sqrt(n))
-    rows = math.ceil(n / cols)
-    r = min(1.0 / (2 * cols), 1.0 / (2 * rows))
+def select(values):
     out = []
-    for i in range(n):
-        col, row = i % cols, i // cols
-        out.append(((col + 0.5) / cols, (row + 0.5) / rows, r))
+    for value in values:
+        if value >= 0:
+            out.append(value)
     return out
+=======
+def select(values):
+    return [value for value in values if value >= 0]
 >>>>>>> REPLACE
 
 Note that imports go inside the function or at the top of the file -- either
@@ -226,8 +219,9 @@ def _failure_guidance() -> str:
         FailureKind.TIMEOUT: "The program ran past its time limit. Not necessarily wrong, but too slow: reduce the work per call rather than micro-optimising.",
         FailureKind.CRASH: "The program raised while being scored. The traceback below points at the line.",
         FailureKind.WRONG_ANSWER: "The program returned something of the wrong shape or type. Re-read the required return value.",
-        FailureKind.CONSTRAINT_VIOLATION: "The program returned a well-formed answer that breaks a stated rule. This is the interesting failure: the structure is right and the geometry is wrong.",
+        FailureKind.CONSTRAINT_VIOLATION: "The program returned a well-formed answer that breaks a stated rule. The failure detail identifies the violated condition.",
         FailureKind.OOM: "The program used too much memory. Usually an accidentally quadratic allocation.",
+        FailureKind.NONDETERMINISTIC: "Repeated evaluations disagreed beyond the task's promotion tolerance.",
         FailureKind.INFRA_ERROR: "Our harness failed, not your program. You will not see this.",
     }
     lines = ["# What the failure kinds mean", ""]
@@ -237,92 +231,98 @@ def _failure_guidance() -> str:
 
 
 WORKED_CYCLE = """\
-# A worked attempt, end to end
+# A domain-neutral worked edit
 
-This is what one full cycle looks like, so the shape of the loop is clear.
-
-## The program you are given
+Suppose the program contains:
 
 ```python
-import math
-
-
-def pack(n):
-    cols = math.ceil(math.sqrt(n))
-    rows = math.ceil(n / cols)
-    r = min(1.0 / (2 * cols), 1.0 / (2 * rows))
-    circles = []
-    for i in range(n):
-        col, row = i % cols, i // cols
-        circles.append(((col + 0.5) / cols, (row + 0.5) / rows, r))
-    return circles
+def transform(values):
+    out = []
+    for value in values:
+        out.append(value + 1)
+    return out
 ```
 
-It scores 2.1667 at `n = 26`: a 6x5 grid, every radius 1/12.
-
-## A first attempt, and why it fails
-
-Suppose you reason that the radius is too conservative and simply scale it up:
+An exact, mechanically applicable edit is:
 
 <<<<<<< SEARCH
-    r = min(1.0 / (2 * cols), 1.0 / (2 * rows))
+def transform(values):
+    out = []
+    for value in values:
+        out.append(value + 1)
+    return out
 =======
-    r = min(1.0 / (2 * cols), 1.0 / (2 * rows)) * 1.15
+def transform(values):
+    return [value + 1 for value in values]
 >>>>>>> REPLACE
 
-This applies cleanly and then fails:
+The example demonstrates only the patch protocol: copy the existing text
+exactly, make one coherent change, and keep the replacement syntactically
+complete. It conveys no information about the benchmark being solved.
+"""
 
-    constraint_violation
-    circles 0 and 1 overlap: dist=0.166667 < r_i+r_j=0.191667
 
-Read that carefully. The centres are 1/6 apart, which is the column pitch, and
-the two radii now sum to more than that. The failure is not "the radius is
-wrong" in the abstract -- it is that radius and spacing are one constraint and
-you changed only one side of it. Nothing about scaling a radius can help while
-the centres stay on a square grid.
+BLIND_SEARCH_POLICY = """\
+# Evidence-guided search policy
 
-## A second attempt that works
+Treat the program, its measured result, and its exact failure as evidence. Do
+not assume that a familiar technique is available, suitable, or already
+implemented correctly. The approach population supplies hypotheses separately
+from the code population; your job in an implementation call is to express the
+selected hypothesis faithfully in the current program and make the smallest
+coherent changes needed to test it.
 
-The structural fix is to change the arrangement so the spacing itself
-improves. Offsetting alternate rows lets rows sit closer together:
+Keep claims operational. A useful hypothesis identifies what behavior should
+change, why that change could improve the stated metric, which parts of the
+program must change together, and what observation would count against it. A
+name or slogan is not a mechanism. When the selected approach leaves an
+implementation detail open, infer it from the contract and the parent program
+rather than inventing new task requirements.
 
-<<<<<<< SEARCH
-    cols = math.ceil(math.sqrt(n))
-    rows = math.ceil(n / cols)
-    r = min(1.0 / (2 * cols), 1.0 / (2 * rows))
-    circles = []
-    for i in range(n):
-        col, row = i % cols, i // cols
-        circles.append(((col + 0.5) / cols, (row + 0.5) / rows, r))
-    return circles
-=======
-    cols = math.ceil(math.sqrt(n))
-    rows = math.ceil(n / cols)
-    # Hexagonal: alternate rows shift half a cell, so rows pack closer.
-    row_pitch = (math.sqrt(3) / 2) / max(rows - 0.5, 0.5)
-    col_pitch = 1.0 / (cols + 0.5)
-    r = min(col_pitch, row_pitch) / 2
-    circles = []
-    for i in range(n):
-        col, row = i % cols, i // cols
-        offset = 0.5 * col_pitch if row % 2 else 0.0
-        x = min(max(r, r + col * col_pitch + offset), 1.0 - r)
-        y = min(max(r, r + row * row_pitch), 1.0 - r)
-        circles.append((x, y, r))
-    return circles
->>>>>>> REPLACE
+Use feedback only for the exact parent shown in the request. Results from other
+candidates can establish broad campaign evidence, but they do not describe the
+state of this program. In particular, do not repair a failure unless the shown
+parent produced that failure, and do not preserve a behavior merely because an
+unrelated candidate scored well.
 
-Two things to notice about this reply. It changes the *structure* rather than
-a constant, which is where the gains are. And it clamps every coordinate into
-`[r, 1 - r]`, so a rounding error near a wall cannot produce an out-of-bounds
-circle and throw the whole attempt away.
+Respect the distinction between proposing and measuring. You cannot know a
+patch's score before it is evaluated. Prefer edits whose intended effect can be
+identified after evaluation, because the system credits transformations by the
+change from their direct code parent. Large rewrites are sometimes necessary,
+but they mix many causal claims and are harder to learn from than a small set of
+coherent edits.
 
-## What to take from it
+The environment is deliberately not presented as a menu of tools. Third-party
+imports may or may not be present. If an approach genuinely requires a
+capability, it may attempt an import; an unavailable import will be reported
+exactly and becomes evidence for future planning. Do not add imports merely to
+probe the environment, and do not assume an unmentioned dependency exists.
 
-The failure message named the exact pair of circles and the exact distance.
-That is enough to identify which constraint bound the solution, and the useful
-edit is the one that relaxes that constraint rather than the one that pushes
-harder against it.
+Determinism is part of correctness. Repeated evaluation of the same source and
+inputs must agree within the task tolerance. Do not use clocks, process
+identity, operating-system entropy, mutable external state, or race timing as a
+source of variation. A result that improves once but cannot be reproduced is a
+failure, not an improvement.
+
+Read the entire current program before editing. Preserve required symbols and
+the public function signature. Account for all coupled state: if one value is
+renamed, rescaled, reordered, cached, or represented differently, update every
+consumer that depends on that choice. Avoid dead branches that make the patch
+look substantial without changing executed behavior.
+
+When feedback reports a syntax, import, type, constraint, timeout, memory, or
+runtime failure, address the earliest demonstrated cause first. Later symptoms
+may disappear once that cause is fixed. Keep the repaired candidate close
+enough to the failed one that the evaluation teaches whether the diagnosis was
+right. When feedback reports a valid score, focus on the selected approach's
+mechanism and its observed parent-relative effect rather than unrelated
+cosmetic cleanup.
+
+Before replying, mentally apply every SEARCH/REPLACE block to the exact source.
+Check that each SEARCH occurs once, the replacements form valid Python, all
+required names remain bound, and the result can execute without relying on
+prose outside the patch. The patch parser is intentionally strict so accepted
+edits have unambiguous provenance.
 """
 
 WORKING_METHOD = """\
@@ -344,18 +344,18 @@ score is computed, not judged, so a change that is obviously correct and
 slightly better beats a speculative rewrite that might be much better and
 might not run at all.
 
-**One idea per attempt.** If you change the layout strategy and the radius
-computation and the ordering in one reply, and the score drops, nothing has
-been learned about which of the three was responsible. Attempts are cheap;
-ambiguity about what caused a change is expensive.
+**One idea per attempt.** If you change several independent mechanisms in one
+reply and the score drops, nothing has been learned about which was
+responsible. Attempts are cheap; ambiguity about what caused a change is
+expensive.
 
-**Failures are information, not setbacks.** A CONSTRAINT_VIOLATION with a
-specific pair of overlapping circles tells you exactly which part of the
-geometry is wrong. Read the detail before changing anything.
+**Failures are information, not setbacks.** A CONSTRAINT_VIOLATION identifies
+a concrete rule the result broke. Read the detail before changing anything.
 
 **Do not add defensive code.** There is no user, no malformed input, and no
-partial failure to recover from. `n` is always a positive integer. Code spent
-on validation is code not spent on the packing.
+partial failure to recover from. The contract defines the complete input
+domain. Code spent accepting inputs outside that domain cannot improve the
+measured objective.
 """
 
 UNTRUSTED_POLICY = f"""\
@@ -407,6 +407,10 @@ small accepted improvement compounds into the next attempt.
 """
 
 MODE_INSTRUCTIONS: dict[Mode, str] = {
+    Mode.IDEATE: (
+        "Describe concrete, testable approaches as requested by the approach JSON contract. "
+        "Do not write or patch code in this mode."
+    ),
     Mode.EXPLORE: (
         "Make a structural change. Replace the approach rather than tuning it: "
         "a different algorithm, a different representation, a different idea "
@@ -435,6 +439,19 @@ class EvalFeedback:
     stage: str | None = None
     score: float | None = None
     program_output: str | None = None
+    # Set only on an escalated (plateau) call. The model cannot otherwise
+    # know the search has stalled -- each call sees one parent and no
+    # history, so it keeps proposing variations of whatever it is shown,
+    # which is exactly what a stalled run keeps doing.
+    stalled_for: int | None = None
+    stalled_best: float | None = None
+    # How long the program actually ran, against the limit it was given.
+    # Measured on every evaluation since M0 and, until now, never shown to
+    # the model that wrote it: a candidate could score well in 4% of its
+    # time budget and be told only its score, which makes "spend the
+    # budget" advice in a contract unfalsifiable from the inside.
+    duration_s: float | None = None
+    timeout_s: float | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -452,14 +469,23 @@ class PromptBuilder:
     as a silent cache miss rather than as an error.
     """
 
-    def __init__(self, *, task_name: str, contract: str) -> None:
+    def __init__(self, *, task_name: str, contract: str, environment: str | None = None) -> None:
         self.task_name = task_name
         self.contract = contract.strip()
+        # Environment goes in the *stable* prefix: it is byte-identical for
+        # every call of a run, so it is cached rather than re-sent, and a
+        # model that has to guess what is importable wastes whole calls.
+        if environment is None:
+            from frontier.sandbox.environment import describe_environment
+
+            environment = describe_environment()
         self._stable = (
             f"# Task: {self.task_name}\n\n{self.contract}",
+            environment.strip(),
             DIFF_FORMAT_SPEC.strip(),
             _failure_guidance(),
             WORKED_CYCLE.strip(),
+            BLIND_SEARCH_POLICY.strip(),
             WORKING_METHOD.strip(),
             HOW_SCORING_WORKS.strip(),
             UNTRUSTED_POLICY.strip(),
@@ -475,8 +501,16 @@ class PromptBuilder:
         parents: tuple[Parent, ...],
         mode: Mode,
         feedback: EvalFeedback | None = None,
+        approach_text: str | None = None,
     ) -> PromptParts:
         volatile: list[str] = []
+
+        if approach_text:
+            volatile.append(
+                "# Selected approach\n\n"
+                "This plan was produced by the search's separate ideation population. "
+                "Implement its concrete mechanism.\n\n" + approach_text.strip()
+            )
 
         for parent in parents:
             header = f"# {parent.label}"
@@ -501,6 +535,25 @@ class PromptBuilder:
                 lines.append(untrusted("failure detail", feedback.failure_signature))
         elif feedback.score is not None:
             lines.append(f"Scored {feedback.score:.6g} at stage `{feedback.stage}`.")
+        # Stated as measurement, not advice. Whether a given task rewards
+        # using more of its budget is the contract's business; this only
+        # reports what the program did, which the model otherwise cannot
+        # observe about its own code.
+        if feedback.duration_s is not None and feedback.timeout_s:
+            share = feedback.duration_s / feedback.timeout_s
+            lines.append(
+                f"It ran in {feedback.duration_s:.2f}s of the {feedback.timeout_s:.0f}s "
+                f"limit for that stage ({share:.0%} of the time available)."
+            )
+        if feedback.stalled_for:
+            # State only the measured stall. Each call sees one parent and
+            # otherwise cannot know how long the wider search has plateaued.
+            best = f" of {feedback.stalled_best:.6g}" if feedback.stalled_best is not None else ""
+            lines.append(
+                f"IMPORTANT: the last {feedback.stalled_for} attempts have failed to beat the best score{best}. "
+                "Recent attempts have all been variations on one approach. Do not tune this program further -- "
+                "the remaining gain is not in its parameters. Propose a structurally different method."
+            )
         if feedback.program_output:
             lines.append("")
             lines.append(untrusted("program stdout", feedback.program_output))

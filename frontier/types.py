@@ -35,6 +35,7 @@ class FailureKind(enum.Enum):
     WRONG_ANSWER = "wrong_answer"
     CONSTRAINT_VIOLATION = "constraint_violation"
     OOM = "oom"
+    NONDETERMINISTIC = "nondeterministic"
     INFRA_ERROR = "infra_error"
 
 

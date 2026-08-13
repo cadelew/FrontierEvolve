@@ -50,6 +50,7 @@ class StopReason(enum.Enum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     WALL_CLOCK = "wall_clock"
     TARGET_REACHED = "target_reached"
+    PLATEAU = "plateau"
     NO_WORK = "no_work"
     INTERRUPTED = "interrupted"
     FATAL = "fatal"
@@ -163,6 +164,10 @@ class Controller:
         self._stopped: StopReason | None = None
         self._start = 0.0
         self._target_hit = False
+        # A generate call can produce at most one admitted child. Reserve that
+        # slot before spawning it so concurrent samplers cannot all observe the
+        # same remaining capacity and overshoot max_candidates.
+        self._candidate_reservations = 0
         self.errors: list[tuple[Any, str]] = []
 
     # -- budget -------------------------------------------------------------
@@ -200,6 +205,38 @@ class Controller:
 
     def note_target_reached(self) -> None:
         self._target_hit = True
+
+    def note_budget_exhausted(self) -> None:
+        """Stop admission after a conservative pre-dispatch reservation fails."""
+        self._stopped = StopReason.BUDGET_EXHAUSTED
+
+    def note_plateau(self, message: str) -> None:
+        """Stop: the search has stopped finding anything and is now just
+        spending. Distinct from FATAL (something is broken) and from
+        MAX_CANDIDATES (the run did what it was asked) -- this is the run
+        ending early *because continuing has no expected value*.
+
+        The measured case: a grok-4.5 run peaked at candidate 21 and then
+        produced nothing across the remaining 30, which is 59% of the run
+        and roughly $2.70 spent for no improvement.
+        """
+        self.errors.append(("plateau", message))
+        self._stopped = StopReason.PLATEAU
+
+    def note_fatal(self, message: str) -> None:
+        """Stop the run: something is failing in a way retrying cannot fix.
+
+        The gap this closes: an adapter error that recurs (a rejected API
+        key, a model id the provider does not recognise) trips the
+        CircuitBreaker, which opens for its cooldown, half-opens, fails
+        again, and re-opens -- forever. Nothing else terminates the run,
+        because no candidate is ever produced to count against
+        max_candidates and no money is ever spent to exhaust the budget. A
+        rejected key hung a run for ten minutes before this existed, and
+        would have hung a 250-candidate run indefinitely.
+        """
+        self.errors.append(("fatal", message))
+        self._stopped = StopReason.FATAL
 
     # -- adaptive sampler concurrency ---------------------------------------
 
@@ -294,14 +331,20 @@ class Controller:
         times: admission ends the moment a stop condition fires, while
         already-admitted candidates still deserve to be evaluated.
         """
+        queue_cap = min(self.cfg.ready_queue_cap, self.cfg.evaluator_concurrency)
         while (
             self.sampler_pool.in_flight < self._sampler_target
             and self.sampler_pool.free_slots > 0
-            and len(self.ready) < self.cfg.ready_queue_cap
+            and len(self.ready) + self._candidate_reservations < queue_cap
+            and (
+                self.cfg.max_candidates is None
+                or self.summary.candidates_admitted + self._candidate_reservations < self.cfg.max_candidates
+            )
         ):
             job = self._next_job()
             if job is None:
                 break
+            self._candidate_reservations += 1
             pending.add(self.sampler_pool.spawn(self._run_generate(job), meta=job))
 
     def _dispatch_evaluations(self, pending: set[asyncio.Task[Any]]) -> None:
@@ -333,11 +376,14 @@ class Controller:
         except asyncio.CancelledError:
             if pool is not None:
                 pool.reap(task, failed=True)
+            if is_sampler:
+                self._candidate_reservations = max(0, self._candidate_reservations - 1)
             return
         except BaseException:
             if pool is not None:
                 pool.reap(task, failed=True)
             if is_sampler:
+                self._candidate_reservations = max(0, self._candidate_reservations - 1)
                 self.summary.generate_failures += 1
             else:
                 self.summary.evaluate_failures += 1
@@ -348,7 +394,19 @@ class Controller:
             pool.reap(task)
 
         if is_sampler:
-            for eval_job in result or []:
+            self._candidate_reservations = max(0, self._candidate_reservations - 1)
+            generated = list(result or [])
+            if self.cfg.max_candidates is not None:
+                # Keep enough capacity for sampler calls that still hold a
+                # reservation. Production generators return one child, but
+                # enforcing the boundary here makes the controller safe even
+                # if an adapter batches several results unexpectedly.
+                available = max(
+                    0,
+                    self.cfg.max_candidates - self.summary.candidates_admitted - self._candidate_reservations,
+                )
+                generated = generated[:available]
+            for eval_job in generated:
                 self.summary.candidates_admitted += 1
                 self.ready.append(eval_job)
         else:
